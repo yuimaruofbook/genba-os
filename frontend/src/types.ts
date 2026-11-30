@@ -175,6 +175,8 @@ export interface Me {
   user: { id: string; email: string; name: string; created_at: string }
   tenants: TenantRef[]
   csrf?: string
+  /** none: ログインなし（ローカル利用） / password: メール＋パスワード */
+  auth_mode?: 'none' | 'password'
 }
 
 export interface FileRef {

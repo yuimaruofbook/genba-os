@@ -41,6 +41,9 @@ pub struct Config {
     /// 起動時にブラウザを開く
     pub open_browser: bool,
     pub allow_signup: bool,
+    /// none: ログインなし（ローカル利用。初回アクセスで自動的にローカルユーザーとして入る）
+    /// password: メールアドレス＋パスワードでログイン
+    pub auth_mode: String,
     pub max_upload_bytes: usize,
     pub db_readers: usize,
     pub max_open_tenants: usize,
@@ -70,6 +73,10 @@ impl Config {
             secure_cookie: truthy(env("GENBA_SECURE_COOKIE"), false),
             static_dir: env("GENBA_STATIC_DIR").map(PathBuf::from),
             allow_signup: truthy(env("GENBA_ALLOW_SIGNUP"), true),
+            auth_mode: match env("GENBA_AUTH").as_deref() {
+                Some("password") => "password".into(),
+                _ => "none".into(),
+            },
             max_upload_bytes: env("GENBA_MAX_UPLOAD_MB").and_then(|v| v.parse::<usize>().ok()).unwrap_or(10)
                 * 1024
                 * 1024,
@@ -114,6 +121,17 @@ async fn main() {
 
     let mut config = Config::from_env();
 
+    // ログインなしのまま外部ネットワークに公開しない（誰でも全データを操作できてしまうため）
+    if config.auth_mode == "none" && !config.bind.ip().is_loopback() && std::env::var("GENBA_ALLOW_INSECURE_NO_AUTH").as_deref() != Ok("true") {
+        eprintln!(
+            "ログインなしモード（GENBA_AUTH 未指定）では {} で公開できません。\n\
+             このPCだけで使う場合は GENBA_BIND を 127.0.0.1 にしてください。\n\
+             ネットワークに公開する場合は GENBA_AUTH=password を設定してください。",
+            config.bind
+        );
+        std::process::exit(1);
+    }
+
     // ---- 待ち受けポート: すでに現場OSが動いていればブラウザを開いて終了、他のアプリが使っていれば次のポートへ ----
     let listener = match tokio::net::TcpListener::bind(config.bind).await {
         Ok(l) => l,
@@ -156,7 +174,7 @@ async fn main() {
     let state = AppState(Arc::new(Inner { store, config: config.clone(), login_attempts: Mutex::new(HashMap::new()), kicker }));
     outbox::spawn_worker(state.clone(), rx);
 
-    let mut app = Router::new().nest("/api", routes::router());
+    let mut app = Router::new().nest("/api", routes::router(config.auth_mode == "password"));
     app = match &config.static_dir {
         // 開発用: ディスク上の dist から配信
         Some(dir) => app
@@ -208,6 +226,9 @@ async fn main() {
     println!("   現場OS が起動しました");
     println!("   ブラウザで開く:  {local_url}");
     println!("   データの保存先:  {}", data_abs.display());
+    if config.auth_mode == "none" {
+        println!("   ログイン:        なし（このPCからのアクセスのみ）");
+    }
     println!("   終了するには、この画面を閉じるか Ctrl+C");
     println!("  ============================================");
     println!();

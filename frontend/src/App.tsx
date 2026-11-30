@@ -27,20 +27,26 @@ export default function App() {
 }
 
 function Routes() {
-  const { me, loading } = useSession()
+  const { me, loading, offline, noLogin, refresh } = useSession()
   const { path, query } = useRoute()
 
   const invite = match('/invite/:token', path)
   if (loading) return <Loading />
+  if (offline && !me) return <Offline onRetry={refresh} />
   if (invite) return <Signup invite={invite.token} />
   const reset = match('/reset/:token', path)
-  if (reset) return <ResetPassword token={reset.token} />
-  if (path === '/forgot') return <ForgotPassword />
+  if (!noLogin) {
+    if (reset) return <ResetPassword token={reset.token} />
+    if (path === '/forgot') return <ForgotPassword />
+  } else if (reset || path === '/forgot') {
+    navigate('/')
+    return <Loading />
+  }
   if (!me) {
     if (path === '/signup') return <Signup />
     return <Login />
   }
-  if (path === '/' || path === '/login' || path === '/signup') {
+  if (path === '/' || path === '/login' || path === '/signup' || path === '/forgot') {
     const first = me.tenants[0]
     if (first) {
       navigate(`/t/${first.id}`)
@@ -78,7 +84,7 @@ function TenantRoutes({ sub, query }: { sub: string; query: URLSearchParams }) {
 
 
 function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
-  const { me, setMe } = useSession()
+  const { me, setMe, noLogin } = useSession()
   const { tid, unread, apps } = useTenant()
   const [drawer, setDrawer] = useState(false)
   const [palette, setPalette] = useState(false)
@@ -206,9 +212,11 @@ function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
                 <button onClick={() => setHelp(true)}>
                   <Icon name="keyboard" size={16} /> ショートカット一覧
                 </button>
-                <button onClick={logout}>
-                  <Icon name="logout" size={16} /> ログアウト
-                </button>
+                {!noLogin && (
+                  <button onClick={logout}>
+                    <Icon name="logout" size={16} /> ログアウト
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -374,6 +382,18 @@ function NoTenant() {
         }}
       >
         ログアウト
+      </button>
+    </div>
+  )
+}
+
+function Offline({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div className="page narrow" style={{ paddingTop: 64, textAlign: 'center' }}>
+      <h1 style={{ justifyContent: 'center' }}>サーバーに接続できません</h1>
+      <p className="muted">現場OS が起動しているか確認してください（「現場OSを起動.bat」をダブルクリック）。</p>
+      <button className="btn primary" onClick={onRetry}>
+        再接続
       </button>
     </div>
   )

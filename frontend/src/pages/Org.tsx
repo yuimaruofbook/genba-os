@@ -12,9 +12,11 @@ const ROLE_LABEL: Record<string, string> = { owner: 'オーナー', admin: '管�
 
 export function Org() {
   const { isAdmin } = useTenant()
+  const { noLogin } = useSession()
   const [tab, setTab] = useState<Tab>('members')
   const tabs: [Tab, string][] = [['members', 'メンバー'], ['groups', 'グループ']]
-  if (isAdmin) tabs.push(['invites', '招待'], ['audit', '監査ログ'], ['settings', '組織設定'])
+  // ログインなしモードでは他の人が入れないため、招待は出さない
+  if (isAdmin) tabs.push(...(noLogin ? [] : ([['invites', '招待']] as [Tab, string][])), ['audit', '監査ログ'], ['settings', '組織設定'])
   return (
     <div className="page">
       <h1>組織</h1>
@@ -30,7 +32,7 @@ export function Org() {
 
 function Members() {
   const { tid, members, reload, isAdmin, role } = useTenant()
-  const { me, refresh } = useSession()
+  const { me, refresh, noLogin } = useSession()
   const [error, setError] = useState<string | null>(null)
   const changeRole = async (uid: string, r: string) => {
     setError(null)
@@ -100,7 +102,7 @@ function Members() {
           </tbody>
         </table>
       </div>
-      {isAdmin && <p className="muted small">メンバーを追加するには「招待」タブから招待リンクを発行してください。</p>}
+      {isAdmin && !noLogin && <p className="muted small">メンバーを追加するには「招待」タブから招待リンクを発行してください。</p>}
     </div>
   )
 }

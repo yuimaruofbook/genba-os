@@ -1,10 +1,14 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { get, setCsrf, setUnauthorizedHandler } from './api'
+import { ApiError, get, setCsrf, setUnauthorizedHandler } from './api'
 import type { AppSummary, Group, Me, Member } from './types'
 
 interface SessionCtx {
   me: Me | null
   loading: boolean
+  /** サーバーに接続できない等で /me が取れなかった */
+  offline: boolean
+  /** ログインなしモードか（ログイン画面・ログアウト・パスワード変更を出さない） */
+  noLogin: boolean
   setMe: (m: Me | null) => void
   refresh: () => Promise<void>
 }
@@ -14,24 +18,32 @@ const Ctx = createContext<SessionCtx>(null as unknown as SessionCtx)
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [me, setMeState] = useState<Me | null>(null)
   const [loading, setLoading] = useState(true)
+  const [offline, setOffline] = useState(false)
   const setMe = useCallback((m: Me | null) => {
     if (m?.csrf) setCsrf(m.csrf)
     setMeState(m)
   }, [])
   const refresh = useCallback(async () => {
     try {
+      // ログインなしモードでは、サーバーが自動でローカルユーザーのセッションを発行する
       setMe(await get<Me>('/me'))
-    } catch {
+      setOffline(false)
+    } catch (e) {
       setMe(null)
+      setOffline(!(e instanceof ApiError && e.status === 401))
     } finally {
       setLoading(false)
     }
   }, [setMe])
   useEffect(() => {
-    setUnauthorizedHandler(() => setMeState(null))
+    // セッション切れ（401）になったら取り直す（ログインなしモードなら自動で入り直す）
+    setUnauthorizedHandler(() => {
+      refresh()
+    })
     refresh()
   }, [refresh])
-  return <Ctx.Provider value={{ me, loading, setMe, refresh }}>{children}</Ctx.Provider>
+  const noLogin = me?.auth_mode === 'none'
+  return <Ctx.Provider value={{ me, loading, offline, noLogin, setMe, refresh }}>{children}</Ctx.Provider>
 }
 
 export const useSession = () => useContext(Ctx)

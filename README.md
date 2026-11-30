@@ -35,7 +35,9 @@
 - すでに起動中ならブラウザを開くだけ。8080番が他のアプリに使われていれば、空いているポートを自動で使います。
 - データはフォルダ内の `data` に保存されます。黒いウィンドウを閉じると終了します。
 
-初回はブラウザで「新規登録」からアカウントと組織を作成してください。
+**ログインは不要です（既定）。** 起動するとそのまま「ローカルユーザー」として「マイ組織」に入ります。
+ログインなしモードはこのPCからのアクセス専用で、`127.0.0.1` 以外で待ち受けようとすると起動を止めます（誰でも全データを操作できてしまうため）。
+メール＋パスワードでのログインに戻す場合は `GENBA_AUTH=password` を設定します（新しいサインイン方式は別途追加予定）。
 
 ## 手動でビルド・起動する
 
@@ -70,6 +72,7 @@ http://localhost:5173 を開きます（`/api` は 8080 にプロキシされま
 | `GENBA_BIND` | `127.0.0.1:8080` | 待ち受けアドレス（公開時は `0.0.0.0:8080`） |
 | `GENBA_DATA_DIR` | `./data` | DB・添付ファイルの保存先 |
 | `GENBA_STATIC_DIR` | （exe に埋め込み） | 指定すると画面をそのフォルダから配信（開発用） |
+| `GENBA_AUTH` | `none` | `none`: ログインなし（ローカル専用、ローカルユーザーを自動作成）/ `password`: メール＋パスワードでログイン |
 | `GENBA_OPEN_BROWSER` | `true`（CI では `false`） | 起動時にブラウザを開く |
 | `GENBA_SECURE_COOKIE` | `false` | HTTPS 配信時は `true`（Cookie に Secure 属性） |
 | `GENBA_ALLOW_SIGNUP` | `true` | `false` で招待制に |
@@ -141,7 +144,7 @@ cd backend; cargo test
 cd frontend; npm run typecheck
 ```
 
-API 結合テスト（86項目。Git Bash 等で実行。サーバーは `GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true` で起動しておく）:
+API 結合テスト（86項目。Git Bash 等で実行。サーバーは `GENBA_AUTH=password GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true` で起動しておく）:
 
 ```powershell
 bash tools/smoke.sh

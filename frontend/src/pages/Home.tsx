@@ -24,7 +24,7 @@ function greeting() {
 
 export function Home() {
   const { tid, members, isAdmin, apps: sideApps } = useTenant()
-  const { me } = useSession()
+  const { me, noLogin } = useSession()
   const [stats, setStats] = useState<{ apps: Stat[]; assigned_total: number } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [q, setQ] = useState('')
@@ -49,7 +49,7 @@ export function Home() {
   const steps = [
     { done: (apps?.length ?? 0) > 0, label: 'アプリを作る', desc: 'テンプレートから数秒で作れます', href: `#/t/${tid}/apps/new` },
     { done: total > 0, label: 'レコードを登録する', desc: '画面から1件追加するか、CSVで取り込み', href: apps?.[0] ? `#/t/${tid}/apps/${apps[0].id}/records/new` : `#/t/${tid}/apps/new` },
-    { done: members.length > 1, label: 'メンバーを招待する', desc: '招待リンクを送るだけ', href: `#/t/${tid}/org` },
+    ...(noLogin ? [] : [{ done: members.length > 1, label: 'メンバーを招待する', desc: '招待リンクを送るだけ', href: `#/t/${tid}/org` }]),
   ]
   const showSteps = isAdmin && stats !== null && steps.some((s) => !s.done)
   const shown = (apps ?? []).filter((a) => !q || a.name.includes(q) || a.description.includes(q))
@@ -73,7 +73,7 @@ export function Home() {
           <div className="onboarding-head">
             <Icon name="sparkles" />
             <div>
-              <h2>はじめの3ステップ</h2>
+              <h2>はじめの{steps.length}ステップ</h2>
               <p className="muted small">
                 {steps.filter((s) => s.done).length} / {steps.length} 完了
               </p>

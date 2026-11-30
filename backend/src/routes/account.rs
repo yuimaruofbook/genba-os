@@ -110,6 +110,7 @@ async fn session_response(st: &AppState, uid: String, token: String) -> AppResul
         .call(move |c| Ok(c.query_row("SELECT csrf FROM sessions WHERE token_hash = ?1", [&hash], |r| r.get::<_, String>(0))?))
         .await?;
     me["csrf"] = Value::String(csrf);
+    me["auth_mode"] = json!(st.config.auth_mode);
     Ok(([(header::SET_COOKIE, session_cookie(&token, st.config.secure_cookie))], Json(me)).into_response())
 }
 
@@ -125,6 +126,7 @@ pub struct SignupReq {
 }
 
 pub async fn signup(State(st): State<AppState>, Json(r): Json<SignupReq>) -> AppResult<Response> {
+    require_password_mode(&st)?;
     let invite = r.invite.filter(|s| !s.is_empty());
     if !st.config.allow_signup && invite.is_none() {
         return Err(AppError::Forbidden("現在、新規登録は招待制です".into()));
@@ -178,6 +180,7 @@ pub struct LoginReq {
 }
 
 pub async fn login(State(st): State<AppState>, Json(r): Json<LoginReq>) -> AppResult<Response> {
+    require_password_mode(&st)?;
     let email = r.email.trim().to_lowercase();
     {
         let mut m = st.login_attempts.lock().unwrap_or_else(|p| p.into_inner());
@@ -225,12 +228,73 @@ pub async fn logout(State(st): State<AppState>, user: CurrentUser) -> AppResult<
     Ok(([(header::SET_COOKIE, clear_cookie(st.config.secure_cookie))], Json(json!({"ok": true}))).into_response())
 }
 
-pub async fn me(State(st): State<AppState>, user: CurrentUser) -> AppResult<Json<Value>> {
-    let mut v = me_json(&st, user.id.clone()).await?;
+async fn me_for(st: &AppState, user: CurrentUser) -> AppResult<Json<Value>> {
+    let mut v = me_json(st, user.id.clone()).await?;
     if let Some(c) = user.csrf {
         v["csrf"] = Value::String(c);
     }
+    v["auth_mode"] = json!(st.config.auth_mode);
     Ok(Json(v))
+}
+
+/// ログインなしモードで使うローカルユーザー（パスワードは設定しないのでログインには使えない）
+pub const LOCAL_USER_EMAIL: &str = "local@genba-os.invalid";
+
+/// ローカルユーザーと最初の組織を（無ければ）作り、セッションを発行する
+async fn local_session(st: &AppState) -> AppResult<(String, String)> {
+    st.store
+        .control
+        .call(|c| {
+            let tx = c.transaction()?;
+            let uid: Option<String> =
+                tx.query_row("SELECT id FROM users WHERE email = ?1", [LOCAL_USER_EMAIL], |r| r.get(0)).optional()?;
+            let uid = match uid {
+                Some(u) => u,
+                None => {
+                    let u = new_id();
+                    tx.execute(
+                        "INSERT INTO users (id, email, name, password_hash, created_at) VALUES (?1, ?2, 'ローカルユーザー', '!', ?3)",
+                        params![u, LOCAL_USER_EMAIL, now()],
+                    )?;
+                    u
+                }
+            };
+            let tenants: i64 =
+                tx.query_row("SELECT COUNT(*) FROM memberships WHERE user_id = ?1", [&uid], |r| r.get(0))?;
+            if tenants == 0 {
+                let tid = new_id();
+                tx.execute("INSERT INTO tenants (id, name, created_at) VALUES (?1, 'マイ組織', ?2)", params![tid, now()])?;
+                tx.execute(
+                    "INSERT INTO memberships (tenant_id, user_id, role, created_at) VALUES (?1, ?2, 'owner', ?3)",
+                    params![tid, uid, now()],
+                )?;
+            }
+            let token = create_session(&tx, &uid)?;
+            tx.commit()?;
+            Ok((uid, token))
+        })
+        .await
+}
+
+/// GET /api/me — ログインなしモードでは、未ログインでも自動的にローカルユーザーとして入る
+pub async fn me(State(st): State<AppState>, user: Result<CurrentUser, AppError>) -> AppResult<Response> {
+    match user {
+        Ok(u) => Ok(me_for(&st, u).await?.into_response()),
+        Err(AppError::Unauthorized) if st.config.auth_mode == "none" => {
+            let (uid, token) = local_session(&st).await?;
+            session_response(&st, uid, token).await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// パスワード認証が無効なモードでは、ログイン関連の API を閉じる
+fn require_password_mode(st: &AppState) -> AppResult<()> {
+    if st.config.auth_mode == "password" {
+        Ok(())
+    } else {
+        Err(AppError::NotFound)
+    }
 }
 
 #[derive(Deserialize)]
@@ -273,7 +337,7 @@ pub async fn update_me(State(st): State<AppState>, user: CurrentUser, Json(r): J
             })
             .await?;
     }
-    me(State(st), user).await
+    me_for(&st, user).await
 }
 
 #[derive(Deserialize)]
@@ -345,7 +409,7 @@ pub async fn accept_invite(State(st): State<AppState>, user: CurrentUser, Path(t
 
 /// 画面が必要とする公開設定
 pub async fn public_config(State(st): State<AppState>) -> Json<Value> {
-    Json(json!({"allow_signup": st.config.allow_signup, "mail_enabled": st.config.mail_mode != "off"}))
+    Json(json!({"allow_signup": st.config.allow_signup, "mail_enabled": st.config.mail_mode != "off", "auth_mode": st.config.auth_mode}))
 }
 
 #[derive(Deserialize)]
@@ -355,6 +419,7 @@ pub struct ForgotReq {
 
 /// パスワード再設定メールを送る。ユーザーの存在有無は応答から分からないようにする
 pub async fn forgot_password(State(st): State<AppState>, Json(r): Json<ForgotReq>) -> AppResult<Json<Value>> {
+    require_password_mode(&st)?;
     if st.config.mail_mode == "off" {
         return Err(bad("メール送信が設定されていないため、パスワードを再設定できません。管理者に連絡してください"));
     }
@@ -408,6 +473,7 @@ pub struct ResetReq {
 }
 
 pub async fn reset_password(State(st): State<AppState>, Json(r): Json<ResetReq>) -> AppResult<Json<Value>> {
+    require_password_mode(&st)?;
     validate_password(&r.password)?;
     let hash = sha256_hex(&r.token);
     let pw = hash_password(r.password).await?;

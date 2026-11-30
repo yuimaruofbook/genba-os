@@ -36,7 +36,7 @@ jobs:
         working-directory: backend
       - name: Start server
         run: |
-          GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true GENBA_DATA_DIR=$RUNNER_TEMP/data \
+          GENBA_AUTH=password GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true GENBA_DATA_DIR=$RUNNER_TEMP/data \
             ./backend/target/release/genba-os > $RUNNER_TEMP/server.log 2>&1 &
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8080/api/health && break; sleep 1; done
       - name: API smoke test

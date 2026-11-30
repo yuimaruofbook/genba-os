@@ -13,15 +13,19 @@ use axum::{
 
 use crate::{error::AppError, AppState};
 
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/health", get(|| async { "ok" }))
+/// password_auth = false（ログインなしモード）のときは、登録・ログイン・パスワード再設定の API 自体を公開しない
+pub fn router(password_auth: bool) -> Router<AppState> {
+    let mut r = Router::new().route("/health", get(|| async { "ok" }));
+    if password_auth {
+        r = r
+            .route("/auth/signup", post(account::signup))
+            .route("/auth/login", post(account::login))
+            .route("/auth/forgot", post(account::forgot_password))
+            .route("/auth/reset", post(account::reset_password));
+    }
+    r
         // 認証・アカウント
-        .route("/auth/signup", post(account::signup))
-        .route("/auth/login", post(account::login))
         .route("/auth/logout", post(account::logout))
-        .route("/auth/forgot", post(account::forgot_password))
-        .route("/auth/reset", post(account::reset_password))
         .route("/config", get(account::public_config))
         .route("/me", get(account::me).patch(account::update_me))
         .route("/tenants", post(account::create_tenant))

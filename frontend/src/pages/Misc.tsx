@@ -75,7 +75,7 @@ export function Notifications() {
 }
 
 export function Account() {
-  const { me, setMe, refresh } = useSession()
+  const { me, setMe, refresh, noLogin } = useSession()
   const { tid } = useTenant()
   const [name, setName] = useState(me?.user.name ?? '')
   const [pw, setPw] = useState({ current: '', next: '' })
@@ -107,7 +107,7 @@ export function Account() {
 
       <section className="panel stack">
         <h2>プロフィール</h2>
-        <p className="muted small">{me?.user.email}</p>
+        {!noLogin && <p className="muted small">{me?.user.email}</p>}
         <label>
           表示名
           <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
@@ -119,6 +119,7 @@ export function Account() {
 
       <NotificationPrefs />
 
+      {!noLogin && (
       <section className="panel stack">
         <h2>パスワード変更</h2>
         <label>
@@ -144,6 +145,7 @@ export function Account() {
           </button>
         </div>
       </section>
+      )}
 
       <section className="panel stack">
         <h2>APIトークン</h2>
