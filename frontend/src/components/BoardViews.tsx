@@ -5,6 +5,7 @@ import { navigate } from '../router'
 import { useTenant } from '../session'
 import type { AppDef, Condition, RecordData, ViewDef } from '../types'
 import { ErrorBox, Loading } from './ui'
+import { Icon } from './icons'
 
 const LIMIT = 500
 
@@ -130,7 +131,7 @@ export function KanbanView({ app, view, params }: { app: AppDef; view: ViewDef; 
                       </div>
                     )
                   })}
-                  {r.assignees.length > 0 && <div className="small">👤 {r.assignees.map(userName).join(', ')}</div>}
+                  {r.assignees.length > 0 && <div className="small muted row tight"><Icon name="user" size={13} /> {r.assignees.map(userName).join(', ')}</div>}
                 </div>
               ))}
             </div>

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { del, errorMessage, get, patch, post, put } from '../api'
 import { Avatar, ErrorBox, Loading, Modal, Tabs, UserPicker } from '../components/ui'
 import { fmtDateTime } from '../format'
+import { confirmDialog, toast } from '../feedback'
 import { navigate } from '../router'
 import { useSession, useTenant } from '../session'
 import type { Group } from '../types'
@@ -42,7 +43,7 @@ function Members() {
   }
   const remove = async (uid: string, name: string) => {
     const self = uid === me?.user.id
-    if (!window.confirm(self ? 'この組織から脱退しますか？' : `${name} さんを組織から削除しますか？`)) return
+    if (!(await confirmDialog({ title: self ? 'この組織から脱退しますか？' : `${name} さんを組織から削除しますか？`, message: self ? '再度参加するには招待が必要です。' : 'この組織のアプリやデータにアクセスできなくなります。', confirmLabel: self ? '脱退する' : '削除する', danger: true }))) return
     try {
       await del(`/t/${tid}/members/${uid}`)
       if (self) {
@@ -156,7 +157,7 @@ function GroupModal({ tid, group, onClose, onSaved }: { tid: string; group: Grou
     }
   }
   const remove = async () => {
-    if (!group || !window.confirm(`グループ「${group.name}」を削除しますか？`)) return
+    if (!group || !(await confirmDialog({ title: `グループ「${group.name}」を削除しますか？`, message: 'このグループを使ったアクセス権や作業者の設定は無効になります。', confirmLabel: '削除する', danger: true }))) return
     try {
       await del(`/t/${tid}/groups/${group.id}`)
       onSaved()
@@ -225,8 +226,9 @@ function Invites() {
     try {
       await navigator.clipboard.writeText(link(t))
       setCopied(t)
+      toast.success('招待リンクをコピーしました')
     } catch {
-      window.prompt('招待リンクをコピーしてください', link(t))
+      toast.error('コピーできませんでした。リンクを選択して手動でコピーしてください')
     }
   }
   return (
@@ -329,13 +331,12 @@ function TenantSettings() {
   const { tid } = useTenant()
   const { me, refresh } = useSession()
   const [name, setName] = useState(me?.tenants.find((t) => t.id === tid)?.name ?? '')
-  const [msg, setMsg] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const save = async () => {
     try {
       await patch(`/t/${tid}`, { name })
       await refresh()
-      setMsg('保存しました')
+      toast.success('組織名を保存しました')
     } catch (e) {
       setError(errorMessage(e))
     }
@@ -343,7 +344,6 @@ function TenantSettings() {
   return (
     <div className="panel stack narrow-form">
       <ErrorBox error={error} />
-      {msg && <div className="ok-box">{msg}</div>}
       <label>
         組織名
         <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />

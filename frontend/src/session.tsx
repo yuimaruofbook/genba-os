@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { get, setCsrf, setUnauthorizedHandler } from './api'
-import type { Group, Me, Member } from './types'
+import type { AppSummary, Group, Me, Member } from './types'
 
 interface SessionCtx {
   me: Me | null
@@ -47,6 +47,9 @@ interface TenantCtx {
   reload: () => Promise<void>
   unread: number
   refreshUnread: () => void
+  /** サイドバー等で使うアプリ一覧 */
+  apps: AppSummary[] | null
+  reloadApps: () => Promise<void>
 }
 
 const TCtx = createContext<TenantCtx>(null as unknown as TenantCtx)
@@ -57,6 +60,18 @@ export function TenantProvider({ tid, children }: { tid: string; children: React
   const [groups, setGroups] = useState<Group[]>([])
   const [unread, setUnread] = useState(0)
   const role = me?.tenants.find((t) => t.id === tid)?.role ?? 'member'
+
+  const [apps, setApps] = useState<AppSummary[] | null>(null)
+  const reloadApps = useCallback(async () => {
+    try {
+      setApps((await get(`/t/${tid}/apps`)).apps)
+    } catch {
+      setApps([])
+    }
+  }, [tid])
+  useEffect(() => {
+    reloadApps()
+  }, [reloadApps])
 
   const reload = useCallback(async () => {
     const [m, g] = await Promise.all([get(`/t/${tid}/members`), get(`/t/${tid}/groups`)])
@@ -90,8 +105,10 @@ export function TenantProvider({ tid, children }: { tid: string; children: React
       reload,
       unread,
       refreshUnread,
+      apps,
+      reloadApps,
     }
-  }, [tid, role, members, groups, reload, unread, refreshUnread])
+  }, [tid, role, members, groups, reload, unread, refreshUnread, apps, reloadApps])
 
   return <TCtx.Provider value={value}>{children}</TCtx.Provider>
 }

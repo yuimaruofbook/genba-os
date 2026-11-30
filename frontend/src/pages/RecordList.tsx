@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, del, errorMessage, get, post, put, qs } from '../api'
 import { cellText, FieldInput, sysCellText } from '../components/fields'
 import { CalendarView, KanbanView } from '../components/BoardViews'
 import { FilterEditor } from '../components/FilterEditor'
-import { Empty, ErrorBox, Loading, Modal } from '../components/ui'
+import { Icon } from '../components/icons'
+import { Empty, ErrorBox, Modal, Skeleton, SkeletonRows } from '../components/ui'
+import { isTyping } from '../keys'
+import { rememberApp, rememberList } from '../theme'
 import { recordTitle, SYSTEM_FIELDS } from '../format'
+import { confirmDialog, toast } from '../feedback'
 import { navigate } from '../router'
 import { useTenant } from '../session'
 import type { AppDef, Condition, Field, Perms, RecordData, ViewConfig, ViewDef } from '../types'
@@ -51,8 +55,9 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
   const [app, setApp] = useState<AppDef | null>(null)
   const [views, setViews] = useState<ViewDef[]>([])
   const [viewId, setViewId] = useState<number | null>(query.get('view') ? Number(query.get('view')) : null)
-  const [q, setQ] = useState('')
-  const [qInput, setQInput] = useState('')
+  const [q, setQ] = useState(query.get('q') ?? '')
+  const [qInput, setQInput] = useState(query.get('q') ?? '')
+  const searchRef = useRef<HTMLInputElement>(null)
   const [filters, setFilters] = useState<Condition[]>(() => {
     try {
       return JSON.parse(query.get('filters') ?? '[]')
@@ -66,11 +71,10 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
   const [size, setSize] = useState(20)
   const [data, setData] = useState<{ records: RecordData[]; total: number; perms: Perms } | null>(null)
   const [selected, setSelected] = useState<Set<number>>(new Set())
-  const [panel, setPanel] = useState<'none' | 'filter' | 'agg'>(filters.length ? 'filter' : 'none')
+  const [panel, setPanel] = useState<'none' | 'filter' | 'agg'>('none')
   const [viewEditor, setViewEditor] = useState<ViewDef | 'new' | null>(null)
   const [bulkOpen, setBulkOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
 
   const view = views.find((v) => v.id === viewId) ?? null
@@ -110,10 +114,31 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
 
   useEffect(() => {
     setSelected(new Set())
-  }, [data])
+    // 詳細画面の「前へ / 次へ」用に、表示中の並びを覚えておく
+    if (data) rememberList(aid, data.records.map((r) => r.id), location.hash)
+  }, [data, aid])
+
+  useEffect(() => {
+    rememberApp(tid, aid)
+  }, [tid, aid])
+
+  // ショートカット: / で検索、N で新規
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      if (isTyping(e) || e.ctrlKey || e.metaKey || e.altKey) return
+      if (e.key === '/') {
+        e.preventDefault()
+        searchRef.current?.focus()
+      } else if (e.key.toLowerCase() === 'n' && (data?.perms ?? app?.perms)?.add) {
+        navigate(`/t/${tid}/apps/${aid}/records/new`)
+      }
+    }
+    window.addEventListener('keydown', on)
+    return () => window.removeEventListener('keydown', on)
+  }, [tid, aid, data, app])
 
   if (error && !app) return <ErrorBox error={error} />
-  if (!app) return <Loading />
+  if (!app) return <SkeletonPage />
 
   const cols = buildCols(app, view?.config.columns.length ? view.config.columns : defaultColumns(app))
   const records = data?.records ?? []
@@ -130,12 +155,11 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
 
   const onImport = async (file: File | undefined) => {
     if (!file) return
-    setNotice(null)
     setError(null)
     try {
       const text = await readCsvText(file)
       const r = await api('POST', `/t/${tid}/apps/${aid}/import`, text, 'text/csv; charset=utf-8')
-      setNotice(`CSVを取り込みました（追加 ${r.created}件 / 更新 ${r.updated}件）`)
+      toast.success(`CSVを取り込みました（追加 ${r.created}件 / 更新 ${r.updated}件）`)
       loadRecords()
     } catch (e) {
       setError('CSVの取り込みに失敗しました（1件も登録されていません）\n' + errorMessage(e))
@@ -143,10 +167,10 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
   }
 
   const bulkDelete = async () => {
-    if (!window.confirm(`選択した ${selected.size} 件のレコードを削除します。元に戻せません。よろしいですか？`)) return
+    if (!(await confirmDialog({ title: `${selected.size}件のレコードを削除しますか？`, message: 'コメント・履歴・添付ファイルも削除され、元に戻せません。', confirmLabel: '削除する', danger: true }))) return
     try {
       const r = await post(`/t/${tid}/apps/${aid}/records/bulk-delete`, { ids: [...selected] })
-      setNotice(`${r.deleted}件を削除しました`)
+      toast.success(`${r.deleted}件を削除しました`)
       loadRecords()
     } catch (e) {
       setError(errorMessage(e))
@@ -163,10 +187,19 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
       <div className="page-head">
         <h1>
           <span className="app-icon small">{app.icon || '📄'}</span> {app.name}
+          {data && <span className="count-pill">{data.total.toLocaleString()}件</span>}
         </h1>
         <div className="row">
-          {app.perms.manage && <a className="btn ghost" href={`#/t/${tid}/apps/${aid}/settings`}>⚙ 設定</a>}
-          {perms.add && <a className="btn primary" href={`#/t/${tid}/apps/${aid}/records/new`}>＋ レコードを追加</a>}
+          {app.perms.manage && (
+            <a className="btn ghost" href={`#/t/${tid}/apps/${aid}/settings`}>
+              <Icon name="settings" size={16} /> 設定
+            </a>
+          )}
+          {perms.add && (
+            <a className="btn primary" href={`#/t/${tid}/apps/${aid}/records/new`} title="ショートカット: N">
+              <Icon name="plus" size={16} /> レコードを追加
+            </a>
+          )}
         </div>
       </div>
       {app.description && <p className="muted app-description">{app.description}</p>}
@@ -184,14 +217,14 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
           <option value="">（すべてのレコード）</option>
           {views.map((v) => (
             <option key={v.id} value={v.id}>
-              {({ card: '▦ ', kanban: '▥ ', calendar: '📅 ', list: '☰ ' } as const)[v.kind]}
+              {({ card: '▦ ', kanban: '▥ ', calendar: '▤ ', list: '☰ ' } as const)[v.kind]}
               {v.name}
               {v.shared ? '' : '（個人）'}
             </option>
           ))}
         </select>
         <button className="btn small ghost" onClick={() => setViewEditor(view ?? 'new')} title="ビューの作成・編集">
-          {view ? 'ビューを編集' : 'ビューを作成'}
+          <Icon name={view ? 'edit' : 'plus'} size={15} /> {view ? 'ビューを編集' : 'ビューを作成'}
         </button>
         <form
           className="search-form"
@@ -201,23 +234,56 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
             setQ(qInput)
           }}
         >
-          <input className="search" type="search" placeholder="キーワード検索" value={qInput} onChange={(e) => setQInput(e.target.value)} />
+          <Icon name="search" size={16} />
+          <input ref={searchRef} className="search" type="search" placeholder="キーワード検索（/）" value={qInput} onChange={(e) => setQInput(e.target.value)} />
         </form>
         <button className={'btn small ' + (panel === 'filter' || filters.length ? 'active' : 'ghost')} onClick={() => setPanel(panel === 'filter' ? 'none' : 'filter')}>
-          ⏷ 絞り込み{filters.length ? `（${filters.length}）` : ''}
+          <Icon name="filter" size={15} /> 絞り込み{filters.length ? `（${filters.length}）` : ''}
         </button>
         <button className={'btn small ' + (panel === 'agg' ? 'active' : 'ghost')} onClick={() => setPanel(panel === 'agg' ? 'none' : 'agg')}>
-          📊 集計
+          <Icon name="chart" size={15} /> 集計
         </button>
         <div className="spacer" />
-        <a className="btn small ghost" href={exportUrl}>CSV出力</a>
+        <a className="btn small ghost" href={exportUrl} title="表示中の条件で CSV を出力">
+          <Icon name="download" size={15} /> CSV出力
+        </a>
         {(perms.add || perms.edit) && (
-          <label className="btn small ghost">
-            CSV取込
+          <label className="btn small ghost" title="CSV を取り込み（Excel の Shift_JIS にも対応）">
+            <Icon name="upload" size={15} /> CSV取込
             <input type="file" accept=".csv,text/csv" hidden onChange={(e) => { onImport(e.target.files?.[0]); e.target.value = '' }} />
           </label>
         )}
       </div>
+
+      {(filters.length > 0 || q) && (
+        <div className="chip-row">
+          {q && (
+            <span className="filter-chip">
+              <Icon name="search" size={13} /> 「{q}」
+              <button onClick={() => { setQ(''); setQInput(''); setPage(0) }} aria-label="検索を解除">
+                <Icon name="x" size={12} />
+              </button>
+            </span>
+          )}
+          {filters.map((f, i) => (
+            <span key={i} className="filter-chip">
+              {describeFilter(app, f, userName)}
+              <button
+                onClick={() => {
+                  const next = filters.filter((_, j) => j !== i)
+                  setFilters(next)
+                  setDraftFilters(next)
+                  setPage(0)
+                }}
+                aria-label="条件を解除"
+              >
+                <Icon name="x" size={12} />
+              </button>
+            </span>
+          ))}
+          <button className="link-btn" onClick={() => { setFilters([]); setDraftFilters([]); setQ(''); setQInput(''); setPage(0) }}>すべて解除</button>
+        </div>
+      )}
 
       {panel === 'filter' && (
         <div className="panel">
@@ -233,7 +299,6 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
       {panel === 'agg' && <Aggregate app={app} params={listParams} />}
 
       <ErrorBox error={error} />
-      {notice && <div className="ok-box">{notice}</div>}
 
       {selected.size > 0 && (
         <div className="bulk-bar">
@@ -249,9 +314,9 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
       ) : view?.kind === 'calendar' ? (
         <CalendarView app={app} view={view} params={listParams} />
       ) : data === null ? (
-        <Loading />
+        <SkeletonRows />
       ) : records.length === 0 ? (
-        <Empty>
+        <Empty icon={q || filters.length ? 'search' : 'inbox'}>
           {q || filters.length || view ? '条件に一致するレコードはありません' : 'まだレコードがありません'}
           {perms.add && !q && !filters.length && (
             <p>
@@ -368,7 +433,7 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
           onClose={() => setBulkOpen(false)}
           onDone={(n) => {
             setBulkOpen(false)
-            setNotice(`${n}件を更新しました`)
+            toast.success(`${n}件を更新しました`)
             loadRecords()
           }}
         />
@@ -407,7 +472,7 @@ function ViewEditor({ app, view, initialFilters, onClose, onSaved }: { app: AppD
     }
   }
   const remove = async () => {
-    if (!view || !window.confirm(`ビュー「${view.name}」を削除しますか？`)) return
+    if (!view || !(await confirmDialog({ title: `ビュー「${view.name}」を削除しますか？`, message: 'レコードは削除されません。', confirmLabel: '削除する', danger: true }))) return
     try {
       await del(`/t/${tid}/apps/${app.id}/views/${view.id}`)
       onSaved(null)
@@ -660,4 +725,30 @@ function Aggregate({ app, params }: { app: AppDef; params: Record<string, unknow
       )}
     </div>
   )
+}
+
+function SkeletonPage() {
+  return (
+    <div className="page wide">
+      <Skeleton height={14} width={160} />
+      <div style={{ height: 14 }} />
+      <Skeleton height={32} width={280} />
+      <div style={{ height: 20 }} />
+      <SkeletonRows rows={8} />
+    </div>
+  )
+}
+
+const OP_LABEL: Record<string, string> = {
+  eq: '＝', ne: '≠', contains: 'を含む', not_contains: 'を含まない', gt: '＞', gte: '≧', lt: '＜', lte: '≦', empty: 'が空', not_empty: 'が空でない', in: 'のいずれか',
+}
+
+function describeFilter(app: AppDef, f: Condition, userName: (id: string) => string) {
+  const label = app.fields.find((x) => x.code === f.field)?.label ?? SYSTEM_FIELDS.find((x) => x.code === f.field)?.label ?? f.field
+  if (f.op === 'empty' || f.op === 'not_empty') return `${label}${OP_LABEL[f.op]}`
+  let v = String(f.value ?? '')
+  if (v === '$me') v = '自分'
+  else if (['$assignee', '$created_by', '$updated_by'].includes(f.field) || app.fields.find((x) => x.code === f.field)?.type === 'user') v = userName(v)
+  const op = OP_LABEL[f.op] ?? f.op
+  return op.startsWith('を') || op.startsWith('の') ? `${label}「${v}」${op}` : `${label} ${op} ${v}`
 }

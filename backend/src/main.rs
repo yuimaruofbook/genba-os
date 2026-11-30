@@ -7,6 +7,7 @@ mod outbox;
 mod perm;
 mod routes;
 mod search;
+mod static_files;
 mod util;
 
 use std::{
@@ -33,7 +34,12 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub bind: SocketAddr,
     pub secure_cookie: bool,
-    pub static_dir: PathBuf,
+    /// 画面をディスクから配信する場合のディレクトリ（未指定なら exe に埋め込んだ画面を使う）
+    pub static_dir: Option<PathBuf>,
+    /// GENBA_BIND が明示されたか（未指定なら使用中のポートを避けて自動で選ぶ）
+    pub bind_explicit: bool,
+    /// 起動時にブラウザを開く
+    pub open_browser: bool,
     pub allow_signup: bool,
     pub max_upload_bytes: usize,
     pub db_readers: usize,
@@ -58,8 +64,11 @@ impl Config {
             bind: env("GENBA_BIND")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8080))),
+            bind_explicit: env("GENBA_BIND").is_some(),
+            // CI やサーバー運用では開かない（GENBA_OPEN_BROWSER=0 で無効化）
+            open_browser: truthy(env("GENBA_OPEN_BROWSER"), std::env::var("CI").is_err()),
             secure_cookie: truthy(env("GENBA_SECURE_COOKIE"), false),
-            static_dir: env("GENBA_STATIC_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("../frontend/dist")),
+            static_dir: env("GENBA_STATIC_DIR").map(PathBuf::from),
             allow_signup: truthy(env("GENBA_ALLOW_SIGNUP"), true),
             max_upload_bytes: env("GENBA_MAX_UPLOAD_MB").and_then(|v| v.parse::<usize>().ok()).unwrap_or(10)
                 * 1024
@@ -68,7 +77,8 @@ impl Config {
                 std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8)
             }),
             max_open_tenants: env("GENBA_MAX_OPEN_TENANTS").and_then(|v| v.parse().ok()).unwrap_or(512),
-            public_url: env("GENBA_PUBLIC_URL").unwrap_or_else(|| "http://127.0.0.1:8080".into()).trim_end_matches('/').to_string(),
+            // 未指定なら起動後に実際のアドレスで埋める
+            public_url: env("GENBA_PUBLIC_URL").unwrap_or_default().trim_end_matches('/').to_string(),
             mail_mode: env("GENBA_MAIL").unwrap_or_else(|| "off".into()),
             mail_api_url: env("GENBA_MAIL_API_URL").unwrap_or_else(|| "https://api.resend.com/emails".into()),
             mail_api_key: env("GENBA_MAIL_API_KEY").unwrap_or_default(),
@@ -102,31 +112,72 @@ async fn main() {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("genba_os=info")))
         .init();
 
-    let config = Config::from_env();
+    let mut config = Config::from_env();
+
+    // ---- 待ち受けポート: すでに現場OSが動いていればブラウザを開いて終了、他のアプリが使っていれば次のポートへ ----
+    let listener = match tokio::net::TcpListener::bind(config.bind).await {
+        Ok(l) => l,
+        Err(e) => {
+            if already_running(config.bind).await {
+                let url = format!("http://{}", config.bind);
+                println!("現場OS はすでに起動しています: {url}");
+                if config.open_browser {
+                    let _ = open::that(&url);
+                }
+                return;
+            }
+            if config.bind_explicit {
+                eprintln!("ポート {} を使用できません: {e}", config.bind);
+                std::process::exit(1);
+            }
+            let mut found = None;
+            for port in config.bind.port() + 1..config.bind.port() + 20 {
+                let addr = SocketAddr::new(config.bind.ip(), port);
+                if let Ok(l) = tokio::net::TcpListener::bind(addr).await {
+                    found = Some(l);
+                    break;
+                }
+            }
+            found.unwrap_or_else(|| {
+                eprintln!("空いているポートが見つかりませんでした（{} 番から20個）", config.bind.port());
+                std::process::exit(1);
+            })
+        }
+    };
+    let addr = listener.local_addr().expect("local addr");
+    let local_url = format!("http://{}", if addr.ip().is_unspecified() { SocketAddr::new([127, 0, 0, 1].into(), addr.port()) } else { addr });
+    if config.public_url.is_empty() {
+        config.public_url = local_url.clone();
+    }
+
     let store = db::Store::open(&config.data_dir, config.db_readers, config.max_open_tenants).expect("データディレクトリを開けませんでした");
     outbox::MAIL_ENABLED.store(config.mail_mode != "off", std::sync::atomic::Ordering::Relaxed);
     let (kicker, rx) = outbox::channel();
     let state = AppState(Arc::new(Inner { store, config: config.clone(), login_attempts: Mutex::new(HashMap::new()), kicker }));
     outbox::spawn_worker(state.clone(), rx);
 
-    let index = config.static_dir.join("index.html");
-    let app = Router::new()
-        .nest("/api", routes::router())
-        // ハッシュ付きの静的アセットは1年キャッシュ、index.html 等は毎回検証させる
-        .nest_service(
-            "/assets",
-            tower::ServiceBuilder::new()
-                .layer(SetResponseHeaderLayer::overriding(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=31536000, immutable"),
-                ))
-                .service(ServeDir::new(config.static_dir.join("assets"))),
-        )
-        .fallback_service(
-            tower::ServiceBuilder::new()
-                .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")))
-                .service(ServeDir::new(&config.static_dir).fallback(ServeFile::new(index))),
-        )
+    let mut app = Router::new().nest("/api", routes::router());
+    app = match &config.static_dir {
+        // 開発用: ディスク上の dist から配信
+        Some(dir) => app
+            .nest_service(
+                "/assets",
+                tower::ServiceBuilder::new()
+                    .layer(SetResponseHeaderLayer::overriding(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=31536000, immutable"),
+                    ))
+                    .service(ServeDir::new(dir.join("assets"))),
+            )
+            .fallback_service(
+                tower::ServiceBuilder::new()
+                    .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")))
+                    .service(ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html")))),
+            ),
+        // 通常: exe に埋め込んだ画面を配信（ハッシュ付きアセットは1年キャッシュ、index.html は毎回検証）
+        None => app.fallback(static_files::serve),
+    };
+    let app = app
         // JSON・HTML・JS を gzip / brotli で圧縮（一覧APIの転送量を大幅に削減）
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(DefaultBodyLimit::max(config.max_upload_bytes + 64 * 1024))
@@ -151,12 +202,42 @@ async fn main() {
         ))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(config.bind).await.expect("ポートをバインドできませんでした");
-    tracing::info!("現場OS listening on http://{} (data: {})", config.bind, config.data_dir.display());
+    let data_abs = std::fs::canonicalize(&config.data_dir).unwrap_or(config.data_dir.clone());
+    println!();
+    println!("  ============================================");
+    println!("   現場OS が起動しました");
+    println!("   ブラウザで開く:  {local_url}");
+    println!("   データの保存先:  {}", data_abs.display());
+    println!("   終了するには、この画面を閉じるか Ctrl+C");
+    println!("  ============================================");
+    println!();
+    tracing::info!("listening on {addr} (ui: {})", if config.static_dir.is_some() { "disk" } else { "embedded" });
+    if config.open_browser {
+        let url = local_url.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            if let Err(e) = open::that(&url) {
+                tracing::warn!("ブラウザを開けませんでした: {e}");
+            }
+        });
+    }
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await
         .expect("server error");
+}
+
+/// 指定アドレスで現場OSがすでに動いているか（/api/health が "ok" を返すか）
+async fn already_running(addr: SocketAddr) -> bool {
+    let host = if addr.ip().is_unspecified() { SocketAddr::new([127, 0, 0, 1].into(), addr.port()) } else { addr };
+    let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(2)).build() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    match client.get(format!("http://{host}/api/health")).send().await {
+        Ok(r) => r.text().await.map(|t| t == "ok").unwrap_or(false),
+        Err(_) => false,
+    }
 }

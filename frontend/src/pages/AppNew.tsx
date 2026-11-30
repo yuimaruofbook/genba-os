@@ -1,12 +1,13 @@
 import { useState } from 'react'
 import { errorMessage, post } from '../api'
 import { ErrorBox } from '../components/ui'
+import { toast } from '../feedback'
 import { navigate } from '../router'
 import { useTenant } from '../session'
 import { TEMPLATES } from '../templates'
 
 export function AppNew() {
-  const { tid } = useTenant()
+  const { tid, reloadApps } = useTenant()
   const [sel, setSel] = useState(TEMPLATES[0])
   const [name, setName] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -30,6 +31,8 @@ export function AppNew() {
             }
           : undefined,
       })
+      await reloadApps()
+      toast.success('アプリを作成しました')
       navigate(sel.key === 'blank' ? `/t/${tid}/apps/${r.id}/settings` : `/t/${tid}/apps/${r.id}`)
     } catch (e) {
       setError(errorMessage(e))

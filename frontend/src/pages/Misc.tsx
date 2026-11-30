@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
 import { del, errorMessage, get, patch, post, put } from '../api'
-import { ErrorBox, Loading } from '../components/ui'
+import { Empty, ErrorBox, Loading } from '../components/ui'
 import { fmtDateTime, fmtRelative } from '../format'
+import { toast } from '../feedback'
+import { Icon } from '../components/icons'
 import { navigate } from '../router'
 import { useSession, useTenant } from '../session'
 import type { Me } from '../types'
@@ -16,7 +18,7 @@ interface Notif {
   created_at: string
 }
 
-const KIND_ICON: Record<string, string> = { assigned: '📌', status: '✅', mention: '＠', comment: '💬' }
+const KIND_ICON: Record<string, string> = { assigned: 'inbox', status: 'check', mention: 'message', comment: 'message' }
 
 export function Notifications() {
   const { tid, refreshUnread } = useTenant()
@@ -51,13 +53,13 @@ export function Notifications() {
       {list === null ? (
         <Loading />
       ) : list.length === 0 ? (
-        <p className="muted">通知はありません</p>
+        <Empty icon="bell">通知はありません</Empty>
       ) : (
         <ul className="notif-list">
           {list.map((n) => (
             <li key={n.id} className={n.read ? '' : 'unread'}>
               <button onClick={() => open(n)}>
-                <span className="notif-icon">{KIND_ICON[n.kind] ?? '🔔'}</span>
+                <span className="notif-icon"><Icon name={KIND_ICON[n.kind] ?? 'bell'} /></span>
                 <span className="grow">
                   <span className="notif-title">{n.title}</span>
                   {n.body && <span className="notif-body muted">{n.body}</span>}
@@ -78,7 +80,6 @@ export function Account() {
   const [name, setName] = useState(me?.user.name ?? '')
   const [pw, setPw] = useState({ current: '', next: '' })
   const [tenantName, setTenantName] = useState('')
-  const [msg, setMsg] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [tokens, setTokens] = useState<any[] | null>(null)
   const [tokenName, setTokenName] = useState('')
@@ -90,11 +91,10 @@ export function Account() {
   useEffect(loadTokens, [loadTokens])
 
   const run = async (fn: () => Promise<void>, ok: string) => {
-    setMsg(null)
     setError(null)
     try {
       await fn()
-      setMsg(ok)
+      toast.success(ok)
     } catch (e) {
       setError(errorMessage(e))
     }
@@ -104,7 +104,6 @@ export function Account() {
     <div className="page narrow">
       <h1>アカウント設定</h1>
       <ErrorBox error={error} />
-      {msg && <div className="ok-box">{msg}</div>}
 
       <section className="panel stack">
         <h2>プロフィール</h2>
@@ -245,6 +244,7 @@ function NotificationPrefs() {
     const { mail_enabled: _m, ...body } = next
     await put(`/t/${tid}/notification-settings`, body)
     setSaved(true)
+    toast.success('通知設定を保存しました')
   }
   return (
     <section className="panel stack">

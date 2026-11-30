@@ -4,6 +4,7 @@ import { parseExpr } from '../calc'
 import { fieldKind } from '../components/FilterEditor'
 import { ErrorBox, Loading, Tabs } from '../components/ui'
 import { FIELD_TYPE_ICONS, FIELD_TYPE_LABELS } from '../format'
+import { toast } from '../feedback'
 import { navigate } from '../router'
 import { useTenant } from '../session'
 import type { ActionDef, AppDef, AppSettings, AppSummary, Field, FieldType, PermEntry, StatusDef, Webhook } from '../types'
@@ -38,7 +39,7 @@ function newField(type: FieldType, fields: Field[]): Field {
 }
 
 export function AppEditor({ aid }: { aid: number }) {
-  const { tid } = useTenant()
+  const { tid, reloadApps } = useTenant()
   const [app, setApp] = useState<AppDef | null>(null)
   const [draft, setDraft] = useState<Draft | null>(null)
   const [tab, setTab] = useState<Tab>('form')
@@ -55,6 +56,17 @@ export function AppEditor({ aid }: { aid: number }) {
       })
       .catch((e) => setError(errorMessage(e)))
   }, [tid, aid])
+
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        document.getElementById('app-save')?.click()
+      }
+    }
+    window.addEventListener('keydown', on)
+    return () => window.removeEventListener('keydown', on)
+  }, [])
 
   useEffect(() => {
     if (!dirty) return
@@ -83,6 +95,8 @@ export function AppEditor({ aid }: { aid: number }) {
       setDraft({ name: a.name, description: a.description, icon: a.icon, published: a.published, fields: a.fields, settings: a.settings })
       setDirty(false)
       setSaved(true)
+      reloadApps()
+      toast.success('アプリを更新しました')
     } catch (e) {
       setError(errorMessage(e))
     } finally {
@@ -103,7 +117,7 @@ export function AppEditor({ aid }: { aid: number }) {
           {saved && <span className="ok-text">保存しました</span>}
           {dirty && <span className="muted small">未保存の変更があります</span>}
           <a className="btn ghost" href={`#/t/${tid}/apps/${aid}`}>アプリに戻る</a>
-          <button className="btn primary" onClick={save} disabled={saving || !dirty}>{saving ? '保存中…' : 'アプリを更新'}</button>
+          <button id="app-save" className="btn primary" onClick={save} disabled={saving || !dirty} title="Ctrl+S">{saving ? '保存中…' : 'アプリを更新'}</button>
         </div>
       </div>
       <ErrorBox error={error} />
@@ -470,7 +484,7 @@ function LookupProps({ field: f, fields, selfId, onChange }: { field: Field; fie
 // ============================================================
 
 function General({ app, draft, update, updateSettings }: { app: AppDef; draft: Draft; update: (d: Partial<Draft>) => void; updateSettings: (s: Partial<AppSettings>) => void }) {
-  const { tid } = useTenant()
+  const { tid, reloadApps } = useTenant()
   const [error, setError] = useState<string | null>(null)
   const [confirmName, setConfirmName] = useState('')
   const textFields = draft.fields.filter((f) => ['text', 'lookup', 'dropdown', 'radio', 'date', 'number'].includes(f.type))
@@ -478,6 +492,8 @@ function General({ app, draft, update, updateSettings }: { app: AppDef; draft: D
   const duplicate = async () => {
     try {
       const r = await post(`/t/${tid}/apps/${app.id}/duplicate`)
+      await reloadApps()
+      toast.success('アプリを複製しました')
       navigate(`/t/${tid}/apps/${r.id}/settings`)
     } catch (e) {
       setError(errorMessage(e))
@@ -486,6 +502,8 @@ function General({ app, draft, update, updateSettings }: { app: AppDef; draft: D
   const remove = async () => {
     try {
       await del(`/t/${tid}/apps/${app.id}`)
+      await reloadApps()
+      toast.success(`アプリ「${app.name}」を削除しました`)
       navigate(`/t/${tid}`)
     } catch (e) {
       setError(errorMessage(e))

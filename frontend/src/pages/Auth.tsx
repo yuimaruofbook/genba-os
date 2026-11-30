@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { errorMessage, get, post } from '../api'
+import { Icon } from '../components/icons'
 import { ErrorBox } from '../components/ui'
 import { navigate } from '../router'
 import { useSession } from '../session'
@@ -8,11 +9,34 @@ import type { Me } from '../types'
 function AuthShell({ children, title }: { children: React.ReactNode; title: string }) {
   return (
     <div className="auth-page">
-      <div className="auth-card">
+      <section className="auth-hero" aria-hidden>
         <div className="brand big">
           <span className="logo">現</span>現場OS
         </div>
-        <p className="muted tagline">誰でも、無料で、業務アプリを。</p>
+        <h1>
+          業務アプリを、
+          <br />
+          誰でも、無料で。
+        </h1>
+        <ul className="hero-points">
+          <li>
+            <Icon name="sparkles" /> テンプレートから数秒でアプリ作成
+          </li>
+          <li>
+            <Icon name="zap" /> 10万件でも一覧・検索が 0.01 秒
+          </li>
+          <li>
+            <Icon name="users" /> 承認フロー・権限・通知まで標準搭載
+          </li>
+          <li>
+            <Icon name="lock" /> 組織ごとにデータを完全分離
+          </li>
+        </ul>
+      </section>
+      <div className="auth-card">
+        <div className="brand only-mobile-flex">
+          <span className="logo">現</span>現場OS
+        </div>
         <h2>{title}</h2>
         {children}
       </div>

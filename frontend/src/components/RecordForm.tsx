@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, errorMessage, post, put } from '../api'
 import { evalExpr, parseExpr, roundTo, rowCalc } from '../calc'
 import { fmtNumber } from '../format'
@@ -83,6 +83,28 @@ export function RecordForm({
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const preview = useMemo(() => calcPreview(app, values), [app, values])
+  const formRef = useRef<HTMLFormElement>(null)
+  const dirty = useMemo(() => JSON.stringify(values) !== JSON.stringify(initial), [values, initial])
+
+  // Ctrl+S で保存、Esc でキャンセル、未保存のまま離れるときは確認
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        formRef.current?.requestSubmit()
+      } else if (e.key === 'Escape' && !document.querySelector('.modal-backdrop')) {
+        onCancel()
+      }
+    }
+    window.addEventListener('keydown', on)
+    return () => window.removeEventListener('keydown', on)
+  }, [onCancel])
+  useEffect(() => {
+    if (!dirty) return
+    const on = (e: BeforeUnloadEvent) => e.preventDefault()
+    window.addEventListener('beforeunload', on)
+    return () => window.removeEventListener('beforeunload', on)
+  }, [dirty])
 
   const set = (code: string, v: unknown) => setValues((s) => ({ ...s, [code]: v }))
 
@@ -112,7 +134,7 @@ export function RecordForm({
   }
 
   return (
-    <form className="record-form" onSubmit={save}>
+    <form className="record-form" onSubmit={save} ref={formRef}>
       <ErrorBox error={error} />
       {sections(app.fields).map((s, i) => (
         <fieldset key={i} className="form-section">
@@ -144,6 +166,8 @@ export function RecordForm({
         </fieldset>
       ))}
       <div className="form-actions sticky">
+        {dirty && <span className="muted small grow">未保存の変更があります</span>}
+        <span className="muted small hide-mobile">Ctrl+S で保存 / Esc でキャンセル</span>
         <button type="button" className="btn ghost" onClick={onCancel} disabled={saving}>キャンセル</button>
         <button type="submit" className="btn primary" disabled={saving}>{saving ? '保存中…' : '保存'}</button>
       </div>

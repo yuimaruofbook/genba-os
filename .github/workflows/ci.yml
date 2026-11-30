@@ -47,6 +47,41 @@ jobs:
         if: failure()
         run: tail -100 $RUNNER_TEMP/server.log
 
+  # ダブルクリックで動く配布物（exe 1つに画面を埋め込み済み）
+  package-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - name: Build UI
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Build server (UI embedded)
+        working-directory: backend
+        run: cargo build --release
+      - name: Assemble package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist-win/tools | Out-Null
+          Copy-Item backend/target/release/genba-os.exe dist-win/
+          Copy-Item '現場OSを起動.bat', 'デスクトップにショートカットを作成.bat' dist-win/
+          Copy-Item tools/start.ps1 dist-win/tools/
+          "genba-os.exe（または 現場OSを起動.bat）をダブルクリックすると、ブラウザで現場OSが開きます。`r`nデータは同じフォルダの data に保存されます。" | Out-File -Encoding utf8 dist-win/はじめにお読みください.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genba-os-windows
+          path: dist-win
+
   frontend:
     runs-on: ubuntu-latest
     defaults:

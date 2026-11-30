@@ -19,11 +19,24 @@
 | 6.6 通知 | ✅ アプリ内通知、**メール通知**（Resend 互換 API、トランザクショナル・アウトボックスで再送）、ユーザーごとの通知設定 |
 | 6.7 ダッシュボード | ✅ ホームの集計カード、アプリごとの件数・合計の棒グラフ集計（日/月/年） |
 | 6.8 API | ✅ REST API（呼び出し回数の上限なし）、APIトークン（Bearer、テナント限定）、**Webhook**（HMAC-SHA256 署名・SSRF 対策・自動再送・送信履歴・テスト送信） / ⏳ OAuth は Phase 2 |
-| 6.9 その他 | ✅ モバイル対応レイアウト、ダークモード（OS設定に追従）、日本語UI |
+| 6.9 その他 | ✅ サイドバー（アプリ一覧）、**Ctrl+K の検索・移動パレット**、キーボードショートカット（`?` で一覧）、トースト通知・確認ダイアログ、詳細画面の前後移動、ダーク/ライト/自動テーマ切替、スマホではドロワーメニュー、日本語UI |
 | 7.1 性能 | 読み取り接続プール、アプリ別の自動式インデックス、FTS5 trigram 全文検索、複数値索引表、応答圧縮。要件（一覧2秒・保存1秒）に対し実測 10ms / 3ms |
 | 7.4 セキュリティ | Argon2id、HttpOnly+SameSite Cookie、CSRFトークン、全SQLパラメータ化、CSP等のヘッダー、ログイン試行制限、監査ログ、楽観ロック、**添付・ルックアップもレコード単位の閲覧範囲で判定**、パスワード再設定（1時間・1回限り・全セッション失効） |
 
-## 動かし方（ローカル）
+## ワンタッチで起動
+
+**Windows: `現場OSを起動.bat` をダブルクリックするだけ。** ブラウザが自動で開きます。
+
+- Rust / Node.js が入っていれば、変更があった分だけ自動でビルドしてから起動します（初回のみ数分、2回目以降は数秒）。
+- `デスクトップにショートカットを作成.bat` を一度実行すると、デスクトップの「現場OS」アイコンから起動できます。
+- 開発環境が無いPCでは、CI が作る配布物 **genba-os-windows**（GitHub の Actions → 最新の実行 → Artifacts）を展開して `genba-os.exe` をダブルクリック。exe 1つに画面まで埋め込まれています。
+- macOS / Linux は `./start.sh`。
+- すでに起動中ならブラウザを開くだけ。8080番が他のアプリに使われていれば、空いているポートを自動で使います。
+- データはフォルダ内の `data` に保存されます。黒いウィンドウを閉じると終了します。
+
+初回はブラウザで「新規登録」からアカウントと組織を作成してください。
+
+## 手動でビルド・起動する
 
 必要なもの: Rust 1.85+、Node.js 20+
 
@@ -35,12 +48,12 @@ cd frontend; npm install; npm run build; cd ..
 cd backend; cargo run --release
 ```
 
-ブラウザで http://127.0.0.1:8080 を開き、「新規登録」からアカウントと組織を作成します。
+画面（frontend/dist）はビルド時に exe へ埋め込まれます。
 
 ### 開発モード（ホットリロード）
 
 ```powershell
-cd backend; cargo run
+cd backend; $env:GENBA_OPEN_BROWSER="0"; cargo run
 ```
 
 ```powershell
@@ -55,11 +68,12 @@ http://localhost:5173 を開きます（`/api` は 8080 にプロキシされま
 |---|---|---|
 | `GENBA_BIND` | `127.0.0.1:8080` | 待ち受けアドレス（公開時は `0.0.0.0:8080`） |
 | `GENBA_DATA_DIR` | `./data` | DB・添付ファイルの保存先 |
-| `GENBA_STATIC_DIR` | `../frontend/dist` | フロントエンドのビルド成果物 |
+| `GENBA_STATIC_DIR` | （exe に埋め込み） | 指定すると画面をそのフォルダから配信（開発用） |
+| `GENBA_OPEN_BROWSER` | `true`（CI では `false`） | 起動時にブラウザを開く |
 | `GENBA_SECURE_COOKIE` | `false` | HTTPS 配信時は `true`（Cookie に Secure 属性） |
 | `GENBA_ALLOW_SIGNUP` | `true` | `false` で招待制に |
 | `GENBA_MAX_UPLOAD_MB` | `10` | 添付ファイルの上限 |
-| `GENBA_PUBLIC_URL` | `http://127.0.0.1:8080` | メール内リンクに使う公開URL |
+| `GENBA_PUBLIC_URL` | 実際に起動したアドレス | メール内リンクに使う公開URL |
 | `GENBA_MAIL` | `off` | `off` / `log`（ログに出力・開発用）/ `api`（Resend 互換 API で送信） |
 | `GENBA_MAIL_API_URL` | `https://api.resend.com/emails` | メール API のエンドポイント |
 | `GENBA_MAIL_API_KEY` | | メール API キー |

@@ -1,6 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { post } from './api'
-import { Loading } from './components/ui'
+import { Icon } from './components/icons'
+import { Loading, Modal } from './components/ui'
+import { ConfirmHost, ToastHost } from './feedback'
+import { isTyping } from './keys'
 import { AppEditor } from './pages/AppEditor'
 import { AppNew } from './pages/AppNew'
 import { ForgotPassword, Login, ResetPassword, Signup } from './pages/Auth'
@@ -11,8 +14,19 @@ import { RecordList } from './pages/RecordList'
 import { RecordDetailPage, RecordNew } from './pages/RecordPages'
 import { match, navigate, useRoute } from './router'
 import { TenantProvider, useSession, useTenant } from './session'
+import { applyTheme, getTheme, type ThemeMode } from './theme'
 
 export default function App() {
+  return (
+    <>
+      <Routes />
+      <ToastHost />
+      <ConfirmHost />
+    </>
+  )
+}
+
+function Routes() {
   const { me, loading } = useSession()
   const { path, query } = useRoute()
 
@@ -40,7 +54,7 @@ export default function App() {
   const sub = t[2] ?? '/'
   return (
     <TenantProvider tid={tid} key={tid}>
-      <Shell>
+      <Shell sub={sub}>
         <TenantRoutes sub={sub} query={query} />
       </Shell>
     </TenantProvider>
@@ -62,26 +76,101 @@ function TenantRoutes({ sub, query }: { sub: string; query: URLSearchParams }) {
   return <NotFound />
 }
 
-function Shell({ children }: { children: React.ReactNode }) {
+
+function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
   const { me, setMe } = useSession()
-  const { tid, unread } = useTenant()
+  const { tid, unread, apps } = useTenant()
+  const [drawer, setDrawer] = useState(false)
+  const [palette, setPalette] = useState(false)
+  const [help, setHelp] = useState(false)
   const [menu, setMenu] = useState(false)
+  const [appFilter, setAppFilter] = useState('')
+  const [theme, setTheme] = useState<ThemeMode>(getTheme)
   const { path } = useRoute()
-  useEffect(() => setMenu(false), [path])
+
+  useEffect(() => {
+    setDrawer(false)
+    setMenu(false)
+  }, [path])
+
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setPalette((p) => !p)
+      } else if (e.key === '?' && !isTyping(e)) {
+        setHelp(true)
+      }
+    }
+    window.addEventListener('keydown', on)
+    return () => window.removeEventListener('keydown', on)
+  }, [])
 
   const logout = async () => {
     await post('/auth/logout').catch(() => {})
     setMe(null)
     navigate('/login')
   }
+  const cycleTheme = () => {
+    const next: ThemeMode = theme === 'system' ? 'light' : theme === 'light' ? 'dark' : 'system'
+    applyTheme(next)
+    setTheme(next)
+  }
   const tenant = me?.tenants.find((t) => t.id === tid)
-  return (
-    <div className="shell">
-      <header className="topbar">
-        <a className="brand" href={`#/t/${tid}`}>
-          <span className="logo">現</span>
-          <span className="brand-text">現場OS</span>
+  const activeApp = sub.match(/^\/apps\/(\d+)/)?.[1]
+  const shownApps = (apps ?? []).filter((a) => !appFilter || a.name.toLowerCase().includes(appFilter.toLowerCase()))
+  const themeLabel = { system: 'テーマ: 自動', light: 'テーマ: ライト', dark: 'テーマ: ダーク' }[theme]
+
+  const nav = (
+    <nav className="side-nav" aria-label="メイン">
+      <a href={`#/t/${tid}`} className={'side-link' + (sub === '/' ? ' active' : '')}>
+        <Icon name="home" /> ホーム
+      </a>
+      <a href={`#/t/${tid}/notifications`} className={'side-link' + (sub === '/notifications' ? ' active' : '')}>
+        <Icon name="bell" /> 通知
+        {unread > 0 && <span className="count">{unread > 99 ? '99+' : unread}</span>}
+      </a>
+      <a href={`#/t/${tid}/org`} className={'side-link' + (sub === '/org' ? ' active' : '')}>
+        <Icon name="users" /> 組織・メンバー
+      </a>
+      <div className="side-section">
+        <span>アプリ</span>
+        <a href={`#/t/${tid}/apps/new`} className="icon-btn" title="アプリを作成" aria-label="アプリを作成">
+          <Icon name="plus" size={16} />
         </a>
+      </div>
+      {(apps?.length ?? 0) > 8 && (
+        <input className="side-filter" placeholder="アプリを絞り込み" value={appFilter} onChange={(e) => setAppFilter(e.target.value)} />
+      )}
+      <div className="side-apps">
+        {apps === null && <div className="skeleton-line" />}
+        {apps?.length === 0 && (
+          <a href={`#/t/${tid}/apps/new`} className="side-link muted">
+            <Icon name="sparkles" /> 最初のアプリを作成
+          </a>
+        )}
+        {shownApps.map((a) => (
+          <a key={a.id} href={`#/t/${tid}/apps/${a.id}`} className={'side-link app' + (activeApp === String(a.id) ? ' active' : '')} title={a.name}>
+            <span className="side-app-icon">{a.icon || '📄'}</span>
+            <span className="ellipsis-text">{a.name}</span>
+          </a>
+        ))}
+      </div>
+    </nav>
+  )
+
+  return (
+    <div className={'layout' + (drawer ? ' drawer-open' : '')}>
+      <aside className="sidebar">
+        <div className="side-head">
+          <a className="brand" href={`#/t/${tid}`}>
+            <span className="logo">現</span>
+            <span className="brand-text">現場OS</span>
+          </a>
+          <button className="icon-btn only-mobile" onClick={() => setDrawer(false)} aria-label="メニューを閉じる">
+            <Icon name="x" />
+          </button>
+        </div>
         {me && me.tenants.length > 1 ? (
           <select className="tenant-select" value={tid} onChange={(e) => navigate(`/t/${e.target.value}`)} aria-label="組織を切り替え">
             {me.tenants.map((t) => (
@@ -89,36 +178,191 @@ function Shell({ children }: { children: React.ReactNode }) {
             ))}
           </select>
         ) : (
-          <span className="tenant-name">{tenant?.name}</span>
+          <div className="tenant-name" title={tenant?.name}>
+            <Icon name="building" size={15} /> {tenant?.name}
+          </div>
         )}
-        <div className="spacer" />
-        <nav className="topnav">
-          <a href={`#/t/${tid}`} className={path === `/t/${tid}` ? 'active' : ''}>ホーム</a>
-          <a href={`#/t/${tid}/org`} className={path.endsWith('/org') ? 'active' : ''}>組織</a>
-          <a href={`#/t/${tid}/notifications`} className={'notif-link' + (path.endsWith('/notifications') ? ' active' : '')} aria-label={`通知 ${unread}件`}>
-            🔔{unread > 0 && <span className="dot">{unread > 99 ? '99+' : unread}</span>}
-          </a>
-        </nav>
-        <div className="user-menu">
-          <button className="user-btn" onClick={() => setMenu(!menu)} aria-expanded={menu}>
-            {me?.user.name} ▾
-          </button>
-          {menu && (
-            <div className="dropdown" onMouseLeave={() => setMenu(false)}>
-              <a href={`#/t/${tid}/account`}>アカウント設定</a>
-              <button onClick={logout}>ログアウト</button>
-            </div>
-          )}
+        <button className="search-trigger" onClick={() => setPalette(true)}>
+          <Icon name="search" size={16} />
+          <span>検索・移動</span>
+          <kbd>Ctrl K</kbd>
+        </button>
+        {nav}
+        <div className="side-foot">
+          <div className="user-menu">
+            <button className="user-btn" onClick={() => setMenu(!menu)} aria-expanded={menu}>
+              <span className="avatar sm">{me?.user.name.slice(0, 1)}</span>
+              <span className="ellipsis-text">{me?.user.name}</span>
+              <Icon name="chevronDown" size={14} />
+            </button>
+            {menu && (
+              <div className="dropdown up" onMouseLeave={() => setMenu(false)}>
+                <a href={`#/t/${tid}/account`}>
+                  <Icon name="user" size={16} /> アカウント設定
+                </a>
+                <button onClick={cycleTheme}>
+                  <Icon name={theme === 'dark' ? 'moon' : theme === 'light' ? 'sun' : 'monitor'} size={16} /> {themeLabel}
+                </button>
+                <button onClick={() => setHelp(true)}>
+                  <Icon name="keyboard" size={16} /> ショートカット一覧
+                </button>
+                <button onClick={logout}>
+                  <Icon name="logout" size={16} /> ログアウト
+                </button>
+              </div>
+            )}
+          </div>
         </div>
-      </header>
-      <main className="main">{children}</main>
+      </aside>
+      <div className="drawer-backdrop" onClick={() => setDrawer(false)} />
+      <div className="content">
+        <header className="mobile-bar">
+          <button className="icon-btn" onClick={() => setDrawer(true)} aria-label="メニュー">
+            <Icon name="menu" />
+          </button>
+          <a className="brand" href={`#/t/${tid}`}>
+            <span className="logo">現</span>
+          </a>
+          <div className="spacer" />
+          <button className="icon-btn" onClick={() => setPalette(true)} aria-label="検索">
+            <Icon name="search" />
+          </button>
+          <a className="icon-btn notif" href={`#/t/${tid}/notifications`} aria-label={`通知 ${unread}件`}>
+            <Icon name="bell" />
+            {unread > 0 && <span className="dot" />}
+          </a>
+        </header>
+        <main className="main">{children}</main>
+      </div>
+      {palette && <CommandPalette onClose={() => setPalette(false)} onTheme={cycleTheme} onHelp={() => setHelp(true)} activeApp={activeApp} />}
+      {help && <ShortcutHelp onClose={() => setHelp(false)} />}
     </div>
+  )
+}
+
+interface Cmd {
+  id: string
+  label: string
+  hint?: string
+  icon: React.ReactNode
+  run: () => void
+}
+
+function CommandPalette({ onClose, onTheme, onHelp, activeApp }: { onClose: () => void; onTheme: () => void; onHelp: () => void; activeApp?: string }) {
+  const { tid, apps } = useTenant()
+  const [q, setQ] = useState('')
+  const [sel, setSel] = useState(0)
+  const list = useRef<HTMLDivElement>(null)
+
+  const cmds = useMemo<Cmd[]>(() => {
+    const go = (to: string) => () => navigate(to)
+    const base: Cmd[] = []
+    const cur = apps?.find((a) => String(a.id) === activeApp)
+    if (cur) {
+      base.push({ id: 'new-rec', label: `「${cur.name}」にレコードを追加`, icon: <Icon name="plus" />, run: go(`/t/${tid}/apps/${cur.id}/records/new`) })
+      if (q.trim()) base.push({ id: 'search-rec', label: `「${cur.name}」で「${q.trim()}」を検索`, icon: <Icon name="search" />, run: go(`/t/${tid}/apps/${cur.id}?q=${encodeURIComponent(q.trim())}`) })
+    }
+    for (const a of apps ?? []) base.push({ id: `app-${a.id}`, label: a.name, hint: 'アプリ', icon: <span className="side-app-icon">{a.icon || '📄'}</span>, run: go(`/t/${tid}/apps/${a.id}`) })
+    base.push(
+      { id: 'home', label: 'ホーム', icon: <Icon name="home" />, run: go(`/t/${tid}`) },
+      { id: 'notif', label: '通知', icon: <Icon name="bell" />, run: go(`/t/${tid}/notifications`) },
+      { id: 'org', label: '組織・メンバー', icon: <Icon name="users" />, run: go(`/t/${tid}/org`) },
+      { id: 'account', label: 'アカウント設定', icon: <Icon name="user" />, run: go(`/t/${tid}/account`) },
+      { id: 'new-app', label: 'アプリを作成', icon: <Icon name="sparkles" />, run: go(`/t/${tid}/apps/new`) },
+      { id: 'theme', label: 'テーマを切り替え（自動 / ライト / ダーク）', icon: <Icon name="moon" />, run: onTheme },
+      { id: 'help', label: 'ショートカット一覧', icon: <Icon name="keyboard" />, run: onHelp },
+    )
+    const k = q.trim().toLowerCase()
+    return k ? base.filter((c) => c.id === 'search-rec' || c.label.toLowerCase().includes(k)) : base
+  }, [apps, tid, q, activeApp, onTheme, onHelp])
+
+  useEffect(() => setSel(0), [q])
+  useEffect(() => {
+    list.current?.querySelector('.active')?.scrollIntoView({ block: 'nearest' })
+  }, [sel])
+
+  const run = (c: Cmd | undefined) => {
+    if (!c) return
+    onClose()
+    c.run()
+  }
+  return (
+    <div className="modal-backdrop cmdk-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="cmdk" role="dialog" aria-label="検索・移動">
+        <div className="cmdk-input">
+          <Icon name="search" />
+          <input
+            autoFocus
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="アプリ名・ページ名・操作を入力"
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') (e.preventDefault(), setSel((s) => Math.min(cmds.length - 1, s + 1)))
+              else if (e.key === 'ArrowUp') (e.preventDefault(), setSel((s) => Math.max(0, s - 1)))
+              else if (e.key === 'Enter') run(cmds[sel])
+              else if (e.key === 'Escape') onClose()
+            }}
+          />
+          <kbd>Esc</kbd>
+        </div>
+        <div className="cmdk-list" ref={list}>
+          {cmds.length === 0 && <div className="muted cmdk-empty">見つかりません</div>}
+          {cmds.map((c, i) => (
+            <button key={c.id} className={'cmdk-item' + (i === sel ? ' active' : '')} onMouseEnter={() => setSel(i)} onClick={() => run(c)}>
+              <span className="cmdk-icon">{c.icon}</span>
+              <span className="grow ellipsis-text">{c.label}</span>
+              {c.hint && <span className="muted small">{c.hint}</span>}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+const SHORTCUTS: [string, string][] = [
+  ['Ctrl + K', '検索・移動（アプリやページへジャンプ）'],
+  ['?', 'このショートカット一覧'],
+  ['/', 'レコード一覧: キーワード検索へ移動'],
+  ['N', 'レコード一覧: レコードを追加'],
+  ['E', 'レコード詳細: 編集'],
+  ['J / K', 'レコード詳細: 次 / 前のレコード'],
+  ['Ctrl + S', 'フォーム: 保存'],
+  ['Esc', '編集をキャンセル・ダイアログを閉じる'],
+]
+
+function ShortcutHelp({ onClose }: { onClose: () => void }) {
+  return (
+    <Modal title="キーボードショートカット" onClose={onClose}>
+      <table className="shortcut-table">
+        <tbody>
+          {SHORTCUTS.map(([k, d]) => (
+            <tr key={k}>
+              <td>
+                {k.split(' / ').map((x, i) => (
+                  <span key={x}>
+                    {i > 0 && ' / '}
+                    {x.split(' + ').map((p, j) => (
+                      <span key={p}>
+                        {j > 0 && ' + '}
+                        <kbd>{p}</kbd>
+                      </span>
+                    ))}
+                  </span>
+                ))}
+              </td>
+              <td>{d}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </Modal>
   )
 }
 
 function NoTenant() {
   return (
-    <div className="page narrow">
+    <div className="page narrow" style={{ paddingTop: 48 }}>
       <h1>所属している組織がありません</h1>
       <p>招待リンクから組織に参加するか、ログアウトして新しいアカウントを作成してください。</p>
       <button

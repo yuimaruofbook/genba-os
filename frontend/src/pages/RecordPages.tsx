@@ -4,7 +4,11 @@ import { FieldValue } from '../components/fields'
 import { initialValues, RecordForm, sections } from '../components/RecordForm'
 import { Avatar, ErrorBox, Loading, Tabs, UserChip, UserPicker } from '../components/ui'
 import { fmtDateTime, fmtRelative, recordTitle } from '../format'
+import { confirmDialog, toast } from '../feedback'
+import { Icon } from '../components/icons'
+import { isTyping } from '../keys'
 import { navigate } from '../router'
+import { listContext, rememberApp } from '../theme'
 import { useTenant } from '../session'
 import type { AppDef, RecordDetail as Detail, Values } from '../types'
 
@@ -36,7 +40,15 @@ export function RecordNew({ aid, copyFrom }: { aid: number; copyFrom?: number })
         </p>
       ) : (
         <div className="panel">
-          <RecordForm app={app} initial={init} onSaved={(d) => navigate(`/t/${tid}/apps/${aid}/records/${d.record.id}`)} onCancel={() => history.back()} />
+          <RecordForm
+            app={app}
+            initial={init}
+            onSaved={(d) => {
+              toast.success(`レコード #${d.record.id} を追加しました`)
+              navigate(`/t/${tid}/apps/${aid}/records/${d.record.id}`)
+            }}
+            onCancel={() => history.back()}
+          />
         </div>
       )}
     </div>
@@ -87,6 +99,28 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
       .catch(() => {})
   }, [load, tid, aid, rid, refreshUnread])
 
+  // 一覧で見ていた並びから前後のレコードを求める
+  const ctx = listContext(aid)
+  const pos = ctx ? ctx.ids.indexOf(rid) : -1
+  const prevId = pos > 0 ? ctx!.ids[pos - 1] : null
+  const nextId = pos >= 0 && pos < (ctx?.ids.length ?? 0) - 1 ? ctx!.ids[pos + 1] : null
+  const backHref = ctx?.query ?? `#/t/${tid}/apps/${aid}`
+
+  useEffect(() => {
+    rememberApp(tid, aid)
+    const on = (e: KeyboardEvent) => {
+      if (isTyping(e) || e.ctrlKey || e.metaKey || e.altKey || editing) return
+      const k = e.key.toLowerCase()
+      if (k === 'e' && d?.perms.edit) {
+        e.preventDefault()
+        setEditing(true)
+      } else if (k === 'j' && nextId) navigate(`/t/${tid}/apps/${aid}/records/${nextId}`)
+      else if (k === 'k' && prevId) navigate(`/t/${tid}/apps/${aid}/records/${prevId}`)
+    }
+    window.addEventListener('keydown', on)
+    return () => window.removeEventListener('keydown', on)
+  }, [tid, aid, d, editing, nextId, prevId])
+
   if (error && !d) return <ErrorBox error={error} />
   if (!app || !d) return <Loading />
   const r = d.record
@@ -96,8 +130,10 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
     setBusy(true)
     setError(null)
     try {
-      setD(await post<Detail>(`/t/${tid}/apps/${aid}/records/${rid}/actions`, { action_id: id }))
+      const nd = await post<Detail>(`/t/${tid}/apps/${aid}/records/${rid}/actions`, { action_id: id })
+      setD(nd)
       setReloadKey((k) => k + 1)
+      toast.success(`「${nd.record.status}」に進めました`)
     } catch (e) {
       setError(errorMessage(e))
     } finally {
@@ -105,9 +141,10 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
     }
   }
   const remove = async () => {
-    if (!window.confirm(`レコード #${r.id} を削除します。元に戻せません。よろしいですか？`)) return
+    if (!(await confirmDialog({ title: `レコード #${r.id} を削除しますか？`, message: 'コメント・履歴・添付ファイルも削除され、元に戻せません。', confirmLabel: '削除する', danger: true }))) return
     try {
       await del(`/t/${tid}/apps/${aid}/records/${rid}`)
+      toast.success(`レコード #${r.id} を削除しました`)
       navigate(`/t/${tid}/apps/${aid}`)
     } catch (e) {
       setError(errorMessage(e))
@@ -116,16 +153,47 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
 
   return (
     <div className="page wide">
-      <div className="breadcrumb">
-        <a href={`#/t/${tid}`}>ホーム</a> › <a href={`#/t/${tid}/apps/${aid}`}>{app.name}</a> › #{r.id}
+      <div className="detail-top">
+        <div className="breadcrumb">
+          <a href={`#/t/${tid}`}>ホーム</a> › <a href={backHref}>{app.name}</a> › #{r.id}
+        </div>
+        {ctx && pos >= 0 && (
+          <div className="pager-mini">
+            <a className={'icon-btn' + (prevId ? '' : ' disabled')} href={prevId ? `#/t/${tid}/apps/${aid}/records/${prevId}` : undefined} aria-label="前のレコード（K）" title="前のレコード（K）">
+              <Icon name="chevronLeft" />
+            </a>
+            <span className="muted small">
+              {pos + 1} / {ctx.ids.length}
+            </span>
+            <a className={'icon-btn' + (nextId ? '' : ' disabled')} href={nextId ? `#/t/${tid}/apps/${aid}/records/${nextId}` : undefined} aria-label="次のレコード（J）" title="次のレコード（J）">
+              <Icon name="chevronRight" />
+            </a>
+          </div>
+        )}
       </div>
       <div className="page-head">
-        <h1 className="record-title">{title}</h1>
+        <h1 className="record-title">
+          <span className="app-icon small">{app.icon || '📄'}</span>
+          {title}
+          <span className="record-no">#{r.id}</span>
+        </h1>
         {!editing && (
           <div className="row wrap">
-            {d.perms.edit && <button className="btn" onClick={() => setEditing(true)}>✎ 編集</button>}
-            {d.perms.add && <a className="btn ghost" href={`#/t/${tid}/apps/${aid}/records/new?copy=${r.id}`}>複製</a>}
-            {d.perms.delete && <button className="btn ghost danger" onClick={remove}>削除</button>}
+            {d.perms.edit && (
+              <button className="btn primary" onClick={() => setEditing(true)} title="ショートカット: E">
+                <Icon name="edit" size={16} /> 編集
+              </button>
+            )}
+            {d.perms.add && (
+              <a className="btn ghost" href={`#/t/${tid}/apps/${aid}/records/new?copy=${r.id}`}>
+                <Icon name="copy" size={16} /> 複製
+              </a>
+            )}
+            {d.perms.delete && (
+              <button className="btn ghost danger" onClick={remove}>
+                <Icon name="trash" size={16} /> 削除
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -165,6 +233,7 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
                 setD(nd)
                 setEditing(false)
                 setReloadKey((k) => k + 1)
+                toast.success('保存しました')
               }}
               onCancel={() => setEditing(false)}
             />

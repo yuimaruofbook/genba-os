@@ -5,6 +5,7 @@ import { fmtDateTime, fmtNumber, fmtSize } from '../format'
 import { useTenant } from '../session'
 import type { Field, FileRef, RecordData, Values } from '../types'
 import { UserChip, UserPicker } from './ui'
+import { Icon } from './icons'
 
 /** フィールド値の表示 */
 export function FieldValue({ field, value }: { field: Field; value: any }) {
@@ -72,7 +73,7 @@ export function FieldValue({ field, value }: { field: Field; value: any }) {
               {f.mime?.startsWith('image/') && !f.mime.includes('svg') ? (
                 <img src={`/api/t/${tid}/files/${f.id}`} alt={f.name} loading="lazy" />
               ) : (
-                '📎 '
+                <Icon name="paperclip" size={14} />
               )}
               {f.name} <span className="muted">({fmtSize(f.size)})</span>
             </a>
@@ -235,7 +236,7 @@ function FileInput({ tid, appId, value, onChange }: { tid: string; appId: number
     <div className="file-input">
       {value.map((f) => (
         <div key={f.id} className="file-row">
-          📎 {f.name} <span className="muted">({fmtSize(f.size)})</span>
+          <Icon name="paperclip" size={14} /> {f.name} <span className="muted">({fmtSize(f.size)})</span>
           <button type="button" className="link-btn danger" onClick={() => onChange(value.filter((x) => x.id !== f.id))}>削除</button>
         </div>
       ))}

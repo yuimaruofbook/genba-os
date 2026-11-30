@@ -1,5 +1,6 @@
 import { useEffect, type ReactNode } from 'react'
 import { useTenant } from '../session'
+import { Icon } from './icons'
 
 export function Modal({ title, onClose, children, footer, wide }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
   useEffect(() => {
@@ -12,7 +13,9 @@ export function Modal({ title, onClose, children, footer, wide }: { title: strin
       <div className={'modal' + (wide ? ' wide' : '')} role="dialog" aria-label={title}>
         <div className="modal-head">
           <h3>{title}</h3>
-          <button className="icon-btn" onClick={onClose} aria-label="閉じる">✕</button>
+          <button className="icon-btn" onClick={onClose} aria-label="閉じる">
+            <Icon name="x" />
+          </button>
         </div>
         <div className="modal-body">{children}</div>
         {footer && <div className="modal-foot">{footer}</div>}
@@ -27,7 +30,26 @@ export function ErrorBox({ error }: { error: string | null }) {
 }
 
 export function Loading() {
-  return <div className="loading">読み込み中…</div>
+  return (
+    <div className="loading" role="status" aria-label="読み込み中">
+      <span className="spinner" />
+    </div>
+  )
+}
+
+export function Skeleton({ height = 16, width }: { height?: number; width?: number | string }) {
+  return <div className="skeleton" style={{ height, width }} />
+}
+
+/** 一覧読み込み中の行プレースホルダー */
+export function SkeletonRows({ rows = 6 }: { rows?: number }) {
+  return (
+    <div className="skeleton-rows" aria-hidden>
+      {Array.from({ length: rows }, (_, i) => (
+        <Skeleton key={i} height={38} />
+      ))}
+    </div>
+  )
 }
 
 export function Tabs<T extends string>({ tabs, value, onChange }: { tabs: [T, string][]; value: T; onChange: (t: T) => void }) {
@@ -95,6 +117,13 @@ export function UserPicker({ value, onChange, placeholder }: { value: string[]; 
   )
 }
 
-export function Empty({ children }: { children: ReactNode }) {
-  return <div className="empty">{children}</div>
+export function Empty({ children, icon = 'inbox' }: { children: ReactNode; icon?: string }) {
+  return (
+    <div className="empty">
+      <span className="empty-icon">
+        <Icon name={icon} size={28} />
+      </span>
+      <div>{children}</div>
+    </div>
+  )
 }
