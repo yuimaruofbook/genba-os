@@ -1,0 +1,316 @@
+import { useCallback, useEffect, useState } from 'react'
+import { del, errorMessage, get, post } from '../api'
+import { FieldValue } from '../components/fields'
+import { initialValues, RecordForm, sections } from '../components/RecordForm'
+import { Avatar, ErrorBox, Loading, Tabs, UserChip, UserPicker } from '../components/ui'
+import { fmtDateTime, fmtRelative, recordTitle } from '../format'
+import { navigate } from '../router'
+import { useTenant } from '../session'
+import type { AppDef, RecordDetail as Detail, Values } from '../types'
+
+export function RecordNew({ aid, copyFrom }: { aid: number; copyFrom?: number }) {
+  const { tid } = useTenant()
+  const [app, setApp] = useState<AppDef | null>(null)
+  const [init, setInit] = useState<Values | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    ;(async () => {
+      const a = await get<AppDef>(`/t/${tid}/apps/${aid}`)
+      let from: Values | undefined
+      if (copyFrom) from = (await get<Detail>(`/t/${tid}/apps/${aid}/records/${copyFrom}`)).record.values
+      setApp(a)
+      setInit(initialValues(a, from))
+    })().catch((e) => setError(errorMessage(e)))
+  }, [tid, aid, copyFrom])
+  if (error) return <ErrorBox error={error} />
+  if (!app || !init) return <Loading />
+  return (
+    <div className="page">
+      <div className="breadcrumb">
+        <a href={`#/t/${tid}`}>ホーム</a> › <a href={`#/t/${tid}/apps/${aid}`}>{app.name}</a> › 新規レコード
+      </div>
+      <h1>{copyFrom ? `レコードを複製（#${copyFrom} から）` : 'レコードを追加'}</h1>
+      {app.fields.length === 0 ? (
+        <p>
+          フォームにフィールドがありません。{app.perms.manage && <a href={`#/t/${tid}/apps/${aid}/settings`}>フォームを編集する</a>}
+        </p>
+      ) : (
+        <div className="panel">
+          <RecordForm app={app} initial={init} onSaved={(d) => navigate(`/t/${tid}/apps/${aid}/records/${d.record.id}`)} onCancel={() => history.back()} />
+        </div>
+      )}
+    </div>
+  )
+}
+
+interface Comment {
+  id: number
+  user_id: string
+  body: string
+  mentions: string[]
+  created_at: string
+}
+
+interface HistoryItem {
+  id: number
+  user_id: string
+  action: string
+  detail: any
+  created_at: string
+}
+
+export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
+  const { tid, refreshUnread } = useTenant()
+  const [app, setApp] = useState<AppDef | null>(null)
+  const [d, setD] = useState<Detail | null>(null)
+  const [editing, setEditing] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [side, setSide] = useState<'comments' | 'history'>('comments')
+  const [reloadKey, setReloadKey] = useState(0)
+
+  const load = useCallback(async () => {
+    const [a, r] = await Promise.all([get<AppDef>(`/t/${tid}/apps/${aid}`), get<Detail>(`/t/${tid}/apps/${aid}/records/${rid}`)])
+    setApp(a)
+    setD(r)
+  }, [tid, aid, rid])
+
+  useEffect(() => {
+    setEditing(false)
+    load().catch((e) => setError(errorMessage(e)))
+    // 該当レコードの通知を既読にする
+    get(`/t/${tid}/notifications?unread=true`)
+      .then((n) => {
+        const ids = n.notifications.filter((x: any) => x.link?.app_id === aid && x.link?.record_id === rid).map((x: any) => x.id)
+        if (ids.length) post(`/t/${tid}/notifications/read`, { ids }).then(refreshUnread)
+      })
+      .catch(() => {})
+  }, [load, tid, aid, rid, refreshUnread])
+
+  if (error && !d) return <ErrorBox error={error} />
+  if (!app || !d) return <Loading />
+  const r = d.record
+  const title = recordTitle(app.fields, app.settings.title_field, r.values, r.id)
+
+  const runAction = async (id: string) => {
+    setBusy(true)
+    setError(null)
+    try {
+      setD(await post<Detail>(`/t/${tid}/apps/${aid}/records/${rid}/actions`, { action_id: id }))
+      setReloadKey((k) => k + 1)
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const remove = async () => {
+    if (!window.confirm(`レコード #${r.id} を削除します。元に戻せません。よろしいですか？`)) return
+    try {
+      await del(`/t/${tid}/apps/${aid}/records/${rid}`)
+      navigate(`/t/${tid}/apps/${aid}`)
+    } catch (e) {
+      setError(errorMessage(e))
+    }
+  }
+
+  return (
+    <div className="page wide">
+      <div className="breadcrumb">
+        <a href={`#/t/${tid}`}>ホーム</a> › <a href={`#/t/${tid}/apps/${aid}`}>{app.name}</a> › #{r.id}
+      </div>
+      <div className="page-head">
+        <h1 className="record-title">{title}</h1>
+        {!editing && (
+          <div className="row wrap">
+            {d.perms.edit && <button className="btn" onClick={() => setEditing(true)}>✎ 編集</button>}
+            {d.perms.add && <a className="btn ghost" href={`#/t/${tid}/apps/${aid}/records/new?copy=${r.id}`}>複製</a>}
+            {d.perms.delete && <button className="btn ghost danger" onClick={remove}>削除</button>}
+          </div>
+        )}
+      </div>
+      <ErrorBox error={error} />
+
+      {app.settings.workflow.enabled && r.status && (
+        <div className="workflow-bar">
+          <div className="wf-steps">
+            {app.settings.workflow.statuses.map((s) => (
+              <span key={s.name} className={'wf-step' + (s.name === r.status ? ' current' : '')}>{s.name}</span>
+            ))}
+          </div>
+          <div className="row wrap">
+            {r.assignees.length > 0 && (
+              <span className="small">
+                作業者: {r.assignees.map((a) => <UserChip key={a} id={a} />)}
+              </span>
+            )}
+            {d.actions.map((a) => (
+              <button key={a.id} className="btn primary small" disabled={busy || editing} onClick={() => runAction(a.id)} title={`→ ${a.to}`}>
+                {a.name}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="detail-layout">
+        <div className="detail-main panel">
+          {editing ? (
+            <RecordForm
+              app={app}
+              initial={initialValues(app, r.values)}
+              recordId={r.id}
+              revision={r.revision}
+              onSaved={(nd) => {
+                setD(nd)
+                setEditing(false)
+                setReloadKey((k) => k + 1)
+              }}
+              onCancel={() => setEditing(false)}
+            />
+          ) : (
+            <>
+              {sections(app.fields).map((s, i) => (
+                <div key={i} className="form-section">
+                  {s.title && <h3 className="section-title">{s.title}</h3>}
+                  <dl className="detail-grid">
+                    {s.fields.map((f) => (
+                      <div key={f.code} className={'detail-item' + (f.width === 'half' ? ' half' : '')}>
+                        <dt>{f.label}</dt>
+                        <dd>
+                          <FieldValue field={f} value={r.values[f.code]} />
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              ))}
+              <MetaLine r={r} />
+            </>
+          )}
+        </div>
+        <aside className="detail-side panel">
+          <Tabs<'comments' | 'history'> tabs={[['comments', 'コメント'], ['history', '変更履歴']]} value={side} onChange={setSide} />
+          {side === 'comments' ? <Comments aid={aid} rid={rid} /> : <History app={app} aid={aid} rid={rid} key={reloadKey} />}
+        </aside>
+      </div>
+    </div>
+  )
+}
+
+function MetaLine({ r }: { r: Detail['record'] }) {
+  const { userName } = useTenant()
+  return (
+    <div className="meta-line muted small">
+      作成: {userName(r.created_by)}（{fmtDateTime(r.created_at)}） ／ 更新: {userName(r.updated_by)}（{fmtDateTime(r.updated_at)}）
+    </div>
+  )
+}
+
+function Comments({ aid, rid }: { aid: number; rid: number }) {
+  const { tid, userName } = useTenant()
+  const [list, setList] = useState<Comment[] | null>(null)
+  const [body, setBody] = useState('')
+  const [mentions, setMentions] = useState<string[]>([])
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const load = useCallback(() => {
+    get(`/t/${tid}/apps/${aid}/records/${rid}/comments`)
+      .then((r) => setList(r.comments))
+      .catch((e) => setError(errorMessage(e)))
+  }, [tid, aid, rid])
+  useEffect(load, [load])
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!body.trim()) return
+    setBusy(true)
+    try {
+      await post(`/t/${tid}/apps/${aid}/records/${rid}/comments`, { body, mentions })
+      setBody('')
+      setMentions([])
+      load()
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="comments">
+      <form onSubmit={submit} className="stack comment-form">
+        <textarea rows={3} value={body} onChange={(e) => setBody(e.target.value)} placeholder="コメントを書く" maxLength={10000} />
+        <UserPicker value={mentions} onChange={setMentions} placeholder="＠ 通知する人を追加" />
+        <div className="row end">
+          <button className="btn small primary" disabled={busy || !body.trim()}>投稿</button>
+        </div>
+      </form>
+      <ErrorBox error={error} />
+      {list === null ? (
+        <Loading />
+      ) : list.length === 0 ? (
+        <p className="muted small">コメントはまだありません</p>
+      ) : (
+        list.map((c) => (
+          <div key={c.id} className="comment">
+            <div className="comment-head">
+              <Avatar id={c.user_id} />
+              <b>{userName(c.user_id)}</b>
+              <span className="muted small" title={fmtDateTime(c.created_at)}>{fmtRelative(c.created_at)}</span>
+            </div>
+            {c.mentions.length > 0 && (
+              <div className="small mention">{c.mentions.map((m) => '@' + userName(m)).join(' ')}</div>
+            )}
+            <div className="pre">{c.body}</div>
+          </div>
+        ))
+      )}
+    </div>
+  )
+}
+
+function History({ app, aid, rid }: { app: AppDef; aid: number; rid: number }) {
+  const { tid, userName } = useTenant()
+  const [list, setList] = useState<HistoryItem[] | null>(null)
+  useEffect(() => {
+    get(`/t/${tid}/apps/${aid}/records/${rid}/history`)
+      .then((r) => setList(r.history))
+      .catch(() => setList([]))
+  }, [tid, aid, rid])
+  if (!list) return <Loading />
+  const label = (code: string) => app.fields.find((f) => f.code === code)?.label ?? code
+  const show = (code: string, v: any): string => {
+    const f = app.fields.find((x) => x.code === code)
+    if (v === null || v === undefined || v === '' || (Array.isArray(v) && !v.length)) return '（空）'
+    if (f?.type === 'user') return (v as string[]).map(userName).join(', ')
+    if (f?.type === 'file') return (v as { name: string }[]).map((x) => x.name).join(', ')
+    if (Array.isArray(v)) return v.join(', ')
+    const s = String(v)
+    return s.length > 80 ? s.slice(0, 80) + '…' : s
+  }
+  return (
+    <ul className="history">
+      {list.map((h) => (
+        <li key={h.id}>
+          <div className="small">
+            <b>{userName(h.user_id)}</b> <span className="muted">{fmtDateTime(h.created_at)}</span>
+          </div>
+          {h.action === 'create' && <div>レコードを作成しました</div>}
+          {h.action === 'status' && (
+            <div>
+              「{h.detail.action}」を実行: {h.detail.from} → <b>{h.detail.to}</b>
+            </div>
+          )}
+          {h.action === 'update' && (
+            <ul className="changes">
+              {Object.entries(h.detail.changes ?? {}).map(([k, c]: [string, any]) => (
+                <li key={k}>
+                  <b>{label(k)}</b>: <span className="muted">{show(k, c.from)}</span> → {show(k, c.to)}
+                </li>
+              ))}
+            </ul>
+          )}
+        </li>
+      ))}
+    </ul>
+  )
+}

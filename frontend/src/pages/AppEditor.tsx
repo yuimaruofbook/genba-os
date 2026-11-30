@@ -1,0 +1,797 @@
+import { useEffect, useMemo, useState } from 'react'
+import { del, errorMessage, get, post, put } from '../api'
+import { parseExpr } from '../calc'
+import { fieldKind } from '../components/FilterEditor'
+import { ErrorBox, Loading, Tabs } from '../components/ui'
+import { FIELD_TYPE_ICONS, FIELD_TYPE_LABELS } from '../format'
+import { navigate } from '../router'
+import { useTenant } from '../session'
+import type { ActionDef, AppDef, AppSettings, AppSummary, Field, FieldType, PermEntry, StatusDef } from '../types'
+
+type Draft = Pick<AppDef, 'name' | 'description' | 'icon' | 'published' | 'fields' | 'settings'>
+type Tab = 'form' | 'general' | 'access' | 'workflow'
+
+const PALETTE: FieldType[] = ['text', 'textarea', 'number', 'calc', 'date', 'datetime', 'radio', 'checkbox', 'dropdown', 'user', 'file', 'lookup', 'section']
+const ICONS = ['📄', '📝', '🏢', '💴', '📊', '📮', '📦', '🛠️', '🚚', '📅', '👥', '✅', '🏗️', '🧾', '🔧', '📈']
+
+function newCode(type: string, fields: Field[]) {
+  let n = fields.length + 1
+  while (fields.some((f) => f.code === `${type}_${n}`)) n++
+  return `${type}_${n}`
+}
+
+function newField(type: FieldType, fields: Field[]): Field {
+  const f: Field = { code: newCode(type, fields), label: FIELD_TYPE_LABELS[type].replace(/（.*）/, ''), type }
+  if (type === 'radio' || type === 'dropdown' || type === 'checkbox') f.options = ['選択肢1', '選択肢2', '選択肢3']
+  if (type === 'calc') f.expression = ''
+  if (type === 'lookup') f.lookup = { app_id: 0, key_field: '', copies: [] }
+  return f
+}
+
+export function AppEditor({ aid }: { aid: number }) {
+  const { tid } = useTenant()
+  const [app, setApp] = useState<AppDef | null>(null)
+  const [draft, setDraft] = useState<Draft | null>(null)
+  const [tab, setTab] = useState<Tab>('form')
+  const [error, setError] = useState<string | null>(null)
+  const [saved, setSaved] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [dirty, setDirty] = useState(false)
+
+  useEffect(() => {
+    get<AppDef>(`/t/${tid}/apps/${aid}`)
+      .then((a) => {
+        setApp(a)
+        setDraft({ name: a.name, description: a.description, icon: a.icon, published: a.published, fields: a.fields, settings: a.settings })
+      })
+      .catch((e) => setError(errorMessage(e)))
+  }, [tid, aid])
+
+  useEffect(() => {
+    if (!dirty) return
+    const on = (e: BeforeUnloadEvent) => e.preventDefault()
+    window.addEventListener('beforeunload', on)
+    return () => window.removeEventListener('beforeunload', on)
+  }, [dirty])
+
+  if (error && !app) return <ErrorBox error={error} />
+  if (!app || !draft) return <Loading />
+  if (!app.perms.manage) return <ErrorBox error="このアプリを管理する権限がありません" />
+
+  const update = (d: Partial<Draft>) => {
+    setDraft({ ...draft, ...d })
+    setDirty(true)
+    setSaved(false)
+  }
+  const updateSettings = (s: Partial<AppSettings>) => update({ settings: { ...draft.settings, ...s } })
+
+  const save = async () => {
+    setSaving(true)
+    setError(null)
+    try {
+      const a = await put<AppDef>(`/t/${tid}/apps/${aid}`, { ...draft, revision: app.revision })
+      setApp(a)
+      setDraft({ name: a.name, description: a.description, icon: a.icon, published: a.published, fields: a.fields, settings: a.settings })
+      setDirty(false)
+      setSaved(true)
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="page wide">
+      <div className="breadcrumb">
+        <a href={`#/t/${tid}`}>ホーム</a> › <a href={`#/t/${tid}/apps/${aid}`}>{app.name}</a> › 設定
+      </div>
+      <div className="page-head">
+        <h1>
+          <span className="app-icon small">{draft.icon || '📄'}</span> {draft.name} の設定
+        </h1>
+        <div className="row">
+          {saved && <span className="ok-text">保存しました</span>}
+          {dirty && <span className="muted small">未保存の変更があります</span>}
+          <a className="btn ghost" href={`#/t/${tid}/apps/${aid}`}>アプリに戻る</a>
+          <button className="btn primary" onClick={save} disabled={saving || !dirty}>{saving ? '保存中…' : 'アプリを更新'}</button>
+        </div>
+      </div>
+      <ErrorBox error={error} />
+      <Tabs<Tab>
+        tabs={[['form', 'フォーム'], ['general', '一般設定'], ['access', 'アクセス権'], ['workflow', 'プロセス管理']]}
+        value={tab}
+        onChange={setTab}
+      />
+      {tab === 'form' && <FormDesigner fields={draft.fields} saved={app.fields} selfId={aid} onChange={(fields) => update({ fields })} />}
+      {tab === 'general' && <General app={app} draft={draft} update={update} updateSettings={updateSettings} />}
+      {tab === 'access' && <Access settings={draft.settings} update={updateSettings} />}
+      {tab === 'workflow' && <WorkflowEditor app={app} fields={draft.fields} settings={draft.settings} update={updateSettings} />}
+    </div>
+  )
+}
+
+// ============================================================
+// フォームデザイナー
+// ============================================================
+
+function FormDesigner({ fields, saved, selfId, onChange }: { fields: Field[]; saved: Field[]; selfId: number; onChange: (f: Field[]) => void }) {
+  const [sel, setSel] = useState<number | null>(fields.length ? 0 : null)
+  const [dragOver, setDragOver] = useState<number | null>(null)
+
+  const insert = (type: FieldType, at?: number) => {
+    const f = newField(type, fields)
+    const i = at ?? (sel !== null ? sel + 1 : fields.length)
+    const next = [...fields.slice(0, i), f, ...fields.slice(i)]
+    onChange(next)
+    setSel(i)
+  }
+  const move = (from: number, to: number) => {
+    if (to < 0 || to > fields.length) return
+    const next = [...fields]
+    const [f] = next.splice(from, 1)
+    next.splice(to > from ? to - 1 : to, 0, f)
+    onChange(next)
+    setSel(to > from ? to - 1 : to)
+  }
+  const setField = (i: number, f: Field) => onChange(fields.map((x, j) => (j === i ? f : x)))
+  const remove = (i: number) => {
+    onChange(fields.filter((_, j) => j !== i))
+    setSel(fields.length > 1 ? Math.max(0, i - 1) : null)
+  }
+
+  const onDrop = (e: React.DragEvent, at: number) => {
+    e.preventDefault()
+    setDragOver(null)
+    const d = e.dataTransfer.getData('text/plain')
+    if (d.startsWith('new:')) insert(d.slice(4) as FieldType, at)
+    else if (d.startsWith('move:')) move(Number(d.slice(5)), at)
+  }
+
+  return (
+    <div className="designer">
+      <aside className="palette">
+        <div className="palette-title">フィールドを追加</div>
+        {PALETTE.map((t) => (
+          <button
+            key={t}
+            className="palette-item"
+            draggable
+            onDragStart={(e) => e.dataTransfer.setData('text/plain', `new:${t}`)}
+            onClick={() => insert(t)}
+          >
+            <span className="ficon">{FIELD_TYPE_ICONS[t]}</span>
+            {FIELD_TYPE_LABELS[t]}
+          </button>
+        ))}
+        <p className="muted small">クリックまたはドラッグで追加</p>
+      </aside>
+
+      <div
+        className="canvas"
+        onDragOver={(e) => {
+          e.preventDefault()
+          if (dragOver === null) setDragOver(fields.length)
+        }}
+        onDrop={(e) => onDrop(e, dragOver ?? fields.length)}
+      >
+        {fields.length === 0 && <div className="canvas-empty">左のパレットからフィールドを追加してください</div>}
+        <div className="canvas-grid">
+          {fields.map((f, i) => (
+            <div
+              key={i}
+              className={'canvas-item' + (f.width === 'half' ? ' half' : '') + (f.type === 'section' ? ' section' : '') + (sel === i ? ' selected' : '') + (dragOver === i ? ' drop-before' : '')}
+              draggable
+              onDragStart={(e) => e.dataTransfer.setData('text/plain', `move:${i}`)}
+              onDragOver={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                setDragOver(i)
+              }}
+              onDrop={(e) => {
+                e.stopPropagation()
+                onDrop(e, i)
+              }}
+              onClick={() => setSel(i)}
+            >
+              <span className="drag-handle" aria-hidden>⋮⋮</span>
+              <span className="ficon">{FIELD_TYPE_ICONS[f.type]}</span>
+              <div className="canvas-item-body">
+                <div className="canvas-label">
+                  {f.label}
+                  {f.required && <span className="req">*</span>}
+                </div>
+                <div className="muted small">
+                  {FIELD_TYPE_LABELS[f.type]} ・ {f.code}
+                </div>
+              </div>
+              <div className="canvas-item-actions">
+                <button className="icon-btn" title="上へ" onClick={(e) => { e.stopPropagation(); move(i, i - 1) }} disabled={i === 0}>↑</button>
+                <button className="icon-btn" title="下へ" onClick={(e) => { e.stopPropagation(); move(i, i + 2) }} disabled={i === fields.length - 1}>↓</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <aside className="props">
+        {sel !== null && fields[sel] ? (
+          <FieldProps
+            key={sel}
+            field={fields[sel]}
+            index={sel}
+            fields={fields}
+            wasSaved={saved.some((s) => s.code === fields[sel].code)}
+            savedCodes={saved.map((s) => s.code)}
+            selfId={selfId}
+            onChange={(f) => setField(sel, f)}
+            onRemove={() => remove(sel)}
+            onDuplicate={() => {
+              const f = { ...structuredClone(fields[sel]), code: newCode(fields[sel].type, fields), label: fields[sel].label + '（コピー）' }
+              onChange([...fields.slice(0, sel + 1), f, ...fields.slice(sel + 1)])
+              setSel(sel + 1)
+            }}
+          />
+        ) : (
+          <p className="muted">フィールドを選択すると設定を編集できます</p>
+        )}
+      </aside>
+    </div>
+  )
+}
+
+function FieldProps({
+  field: f,
+  index,
+  fields,
+  wasSaved,
+  savedCodes,
+  selfId,
+  onChange,
+  onRemove,
+  onDuplicate,
+}: {
+  field: Field
+  index: number
+  fields: Field[]
+  wasSaved: boolean
+  savedCodes: string[]
+  selfId: number
+  onChange: (f: Field) => void
+  onRemove: () => void
+  onDuplicate: () => void
+}) {
+  const [origCode] = useState(f.code)
+  const set = (p: Partial<Field>) => onChange({ ...f, ...p })
+  const hasOptions = f.type === 'radio' || f.type === 'dropdown' || f.type === 'checkbox'
+  const above = fields.slice(0, index).filter((x) => x.type === 'number' || x.type === 'calc')
+  let exprError: string | null = null
+  if (f.type === 'calc') {
+    try {
+      parseExpr(f.expression ?? '')
+    } catch (e) {
+      exprError = (e as Error).message
+    }
+  }
+  const codeChanged = wasSaved || savedCodes.includes(origCode) ? f.code !== origCode : false
+
+  return (
+    <div className="stack">
+      <div className="props-title">
+        <span className="ficon">{FIELD_TYPE_ICONS[f.type]}</span> {FIELD_TYPE_LABELS[f.type]}
+      </div>
+      <label>
+        {f.type === 'section' ? '見出し' : 'フィールド名'}
+        <input value={f.label} onChange={(e) => set({ label: e.target.value })} maxLength={128} />
+      </label>
+      <label>
+        フィールドコード
+        <input value={f.code} onChange={(e) => set({ code: e.target.value.replace(/[^A-Za-z0-9_]/g, '') })} maxLength={64} />
+        <span className="help">半角英数字と _。API・計算式・CSVで使います</span>
+        {codeChanged && <span className="warn-text">コードを変更すると、既存レコードのこの項目の値は引き継がれません</span>}
+      </label>
+      {f.type !== 'section' && (
+        <>
+          {f.type !== 'calc' && (
+            <label className="check">
+              <input type="checkbox" checked={!!f.required} onChange={(e) => set({ required: e.target.checked })} /> 必須項目にする
+            </label>
+          )}
+          {['text', 'number', 'date', 'lookup'].includes(f.type) && (
+            <label className="check">
+              <input type="checkbox" checked={!!f.unique} onChange={(e) => set({ unique: e.target.checked })} /> 値の重複を禁止する
+            </label>
+          )}
+          <label>
+            幅
+            <select value={f.width ?? 'full'} onChange={(e) => set({ width: e.target.value as 'full' | 'half' })}>
+              <option value="full">全幅</option>
+              <option value="half">半分</option>
+            </select>
+          </label>
+          <label>
+            説明（入力欄の下に表示）
+            <input value={f.help ?? ''} onChange={(e) => set({ help: e.target.value || undefined })} />
+          </label>
+        </>
+      )}
+      {hasOptions && (
+        <label>
+          選択肢（1行に1つ）
+          <textarea
+            rows={5}
+            value={(f.options ?? []).join('\n')}
+            onChange={(e) => set({ options: e.target.value.split('\n') })}
+            onBlur={() => set({ options: (f.options ?? []).map((o) => o.trim()).filter(Boolean) })}
+          />
+        </label>
+      )}
+      {['text', 'textarea', 'number', 'date', 'radio', 'dropdown'].includes(f.type) && (
+        <label>
+          初期値
+          {f.type === 'radio' || f.type === 'dropdown' ? (
+            <select value={String(f.default ?? '')} onChange={(e) => set({ default: e.target.value || undefined })}>
+              <option value="">（なし）</option>
+              {(f.options ?? []).map((o) => (
+                <option key={o}>{o}</option>
+              ))}
+            </select>
+          ) : (
+            <input type={f.type === 'date' ? 'date' : 'text'} value={String(f.default ?? '')} onChange={(e) => set({ default: e.target.value || undefined })} />
+          )}
+        </label>
+      )}
+      {(f.type === 'number' || f.type === 'calc') && (
+        <div className="row">
+          <label className="grow">
+            単位
+            <input value={f.unit ?? ''} onChange={(e) => set({ unit: e.target.value || undefined })} placeholder="円" />
+          </label>
+          <label className="grow">
+            小数点以下の桁数
+            <input type="number" min={0} max={10} value={f.decimals ?? ''} onChange={(e) => set({ decimals: e.target.value === '' ? undefined : Number(e.target.value) })} />
+          </label>
+        </div>
+      )}
+      {f.type === 'calc' && (
+        <label>
+          計算式
+          <input value={f.expression ?? ''} onChange={(e) => set({ expression: e.target.value })} placeholder="price * qty" className={exprError ? 'invalid' : ''} />
+          {exprError && <span className="field-error">{exprError}</span>}
+          <span className="help">
+            使えるフィールド（この項目より上の数値）: {above.length ? above.map((a) => <code key={a.code}>{a.code}</code>) : 'なし'}
+            <br />
+            演算子 + - * / ( ) と SUM, MIN, MAX, ROUND, ABS, FLOOR, CEIL
+          </span>
+        </label>
+      )}
+      {f.type === 'lookup' && <LookupProps field={f} fields={fields} selfId={selfId} onChange={onChange} />}
+      <div className="row">
+        <button className="btn small ghost" onClick={onDuplicate}>複製</button>
+        <button className="btn small danger" onClick={onRemove}>削除</button>
+      </div>
+    </div>
+  )
+}
+
+function LookupProps({ field: f, fields, selfId, onChange }: { field: Field; fields: Field[]; selfId: number; onChange: (f: Field) => void }) {
+  const { tid } = useTenant()
+  const [apps, setApps] = useState<AppSummary[]>([])
+  const [src, setSrc] = useState<AppDef | null>(null)
+  const cfg = f.lookup ?? { app_id: 0, key_field: '', copies: [] }
+  const setCfg = (p: Partial<typeof cfg>) => onChange({ ...f, lookup: { ...cfg, ...p } })
+
+  useEffect(() => {
+    get(`/t/${tid}/apps`).then((r) => setApps(r.apps)).catch(() => {})
+  }, [tid])
+  useEffect(() => {
+    if (!cfg.app_id) return setSrc(null)
+    get<AppDef>(`/t/${tid}/apps/${cfg.app_id}`).then(setSrc).catch(() => setSrc(null))
+  }, [tid, cfg.app_id])
+
+  const targets = fields.filter((x) => x.code !== f.code && !['section', 'calc', 'lookup', 'file'].includes(x.type))
+  const srcFields = (src?.fields ?? []).filter((x) => x.type !== 'section')
+  return (
+    <div className="stack sub-panel">
+      <label>
+        参照するアプリ
+        <select value={cfg.app_id || ''} onChange={(e) => setCfg({ app_id: Number(e.target.value), key_field: '', copies: [] })}>
+          <option value="">選択してください</option>
+          {apps.map((a) => (
+            <option key={a.id} value={a.id}>
+              {a.name}
+              {a.id === selfId ? '（このアプリ）' : ''}
+            </option>
+          ))}
+        </select>
+      </label>
+      {src && (
+        <>
+          <label>
+            キーにするフィールド
+            <select value={cfg.key_field} onChange={(e) => setCfg({ key_field: e.target.value })}>
+              <option value="">選択してください</option>
+              {srcFields
+                .filter((x) => ['text', 'number', 'lookup'].includes(x.type))
+                .map((x) => (
+                  <option key={x.code} value={x.code}>{x.label}</option>
+                ))}
+            </select>
+          </label>
+          <div>
+            <div className="label-like">ほかのフィールドへのコピー</div>
+            {cfg.copies.map((c, i) => (
+              <div key={i} className="row tight">
+                <select value={c.from} onChange={(e) => setCfg({ copies: cfg.copies.map((x, j) => (j === i ? { ...x, from: e.target.value } : x)) })}>
+                  {srcFields.map((x) => (
+                    <option key={x.code} value={x.code}>{x.label}</option>
+                  ))}
+                </select>
+                →
+                <select value={c.to} onChange={(e) => setCfg({ copies: cfg.copies.map((x, j) => (j === i ? { ...x, to: e.target.value } : x)) })}>
+                  {targets.map((x) => (
+                    <option key={x.code} value={x.code}>{x.label}</option>
+                  ))}
+                </select>
+                <button className="icon-btn" onClick={() => setCfg({ copies: cfg.copies.filter((_, j) => j !== i) })}>✕</button>
+              </div>
+            ))}
+            {srcFields.length > 0 && targets.length > 0 && (
+              <button className="btn small ghost" onClick={() => setCfg({ copies: [...cfg.copies, { from: srcFields[0].code, to: targets[0].code }] })}>
+                ＋ コピー設定を追加
+              </button>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+// ============================================================
+// 一般設定
+// ============================================================
+
+function General({ app, draft, update, updateSettings }: { app: AppDef; draft: Draft; update: (d: Partial<Draft>) => void; updateSettings: (s: Partial<AppSettings>) => void }) {
+  const { tid } = useTenant()
+  const [error, setError] = useState<string | null>(null)
+  const [confirmName, setConfirmName] = useState('')
+  const textFields = draft.fields.filter((f) => ['text', 'lookup', 'dropdown', 'radio', 'date', 'number'].includes(f.type))
+
+  const duplicate = async () => {
+    try {
+      const r = await post(`/t/${tid}/apps/${app.id}/duplicate`)
+      navigate(`/t/${tid}/apps/${r.id}/settings`)
+    } catch (e) {
+      setError(errorMessage(e))
+    }
+  }
+  const remove = async () => {
+    try {
+      await del(`/t/${tid}/apps/${app.id}`)
+      navigate(`/t/${tid}`)
+    } catch (e) {
+      setError(errorMessage(e))
+    }
+  }
+
+  return (
+    <div className="settings-body stack">
+      <ErrorBox error={error} />
+      <label>
+        アプリ名
+        <input value={draft.name} onChange={(e) => update({ name: e.target.value })} maxLength={100} />
+      </label>
+      <div>
+        <div className="label-like">アイコン</div>
+        <div className="icon-picker">
+          {ICONS.map((i) => (
+            <button key={i} className={draft.icon === i ? 'selected' : ''} onClick={() => update({ icon: i })}>{i}</button>
+          ))}
+          <input value={draft.icon} onChange={(e) => update({ icon: [...e.target.value].slice(0, 2).join('') })} className="icon-input" aria-label="アイコン（絵文字）" />
+        </div>
+      </div>
+      <label>
+        説明
+        <textarea rows={3} value={draft.description} onChange={(e) => update({ description: e.target.value })} maxLength={2000} />
+      </label>
+      <label>
+        レコードのタイトルに使うフィールド
+        <select value={draft.settings.title_field ?? ''} onChange={(e) => updateSettings({ title_field: e.target.value || null })}>
+          <option value="">自動（最初の文字列フィールド）</option>
+          {textFields.map((f) => (
+            <option key={f.code} value={f.code}>{f.label}</option>
+          ))}
+        </select>
+      </label>
+      <label className="check">
+        <input type="checkbox" checked={draft.published} onChange={(e) => update({ published: e.target.checked })} />
+        アプリを公開する（オフにすると管理者のみ利用できます）
+      </label>
+      <hr />
+      <div className="row">
+        <button className="btn ghost" onClick={duplicate}>このアプリを複製（レコードは含みません）</button>
+      </div>
+      <div className="danger-zone stack">
+        <b>アプリの削除</b>
+        <p className="small">すべてのレコード・コメント・履歴・添付ファイルが削除されます。元に戻せません。</p>
+        <label>
+          確認のためアプリ名「{app.name}」を入力
+          <input value={confirmName} onChange={(e) => setConfirmName(e.target.value)} />
+        </label>
+        <div>
+          <button className="btn danger" disabled={confirmName !== app.name} onClick={remove}>アプリを削除する</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ============================================================
+// アクセス権
+// ============================================================
+
+function SubjectSelect({ entry, onChange }: { entry: { type: string; id?: string | null }; onChange: (e: { type: string; id?: string | null }) => void }) {
+  const { members, groups } = useTenant()
+  return (
+    <div className="row tight">
+      <select value={entry.type} onChange={(e) => onChange({ type: e.target.value, id: null })}>
+        <option value="everyone">全員</option>
+        <option value="group">グループ</option>
+        <option value="user">ユーザー</option>
+      </select>
+      {entry.type === 'group' && (
+        <select value={entry.id ?? ''} onChange={(e) => onChange({ ...entry, id: e.target.value })}>
+          <option value="">選択…</option>
+          {groups.map((g) => (
+            <option key={g.id} value={g.id}>{g.name}</option>
+          ))}
+        </select>
+      )}
+      {entry.type === 'user' && (
+        <select value={entry.id ?? ''} onChange={(e) => onChange({ ...entry, id: e.target.value })}>
+          <option value="">選択…</option>
+          {members.map((m) => (
+            <option key={m.id} value={m.id}>{m.name}</option>
+          ))}
+        </select>
+      )}
+    </div>
+  )
+}
+
+function Access({ settings, update }: { settings: AppSettings; update: (s: Partial<AppSettings>) => void }) {
+  const perms = settings.permissions
+  const setP = (i: number, p: Partial<PermEntry>) => update({ permissions: perms.map((x, j) => (j === i ? { ...x, ...p } : x)) })
+  const cols: [keyof PermEntry, string][] = [['view', '閲覧'], ['add', '追加'], ['edit', '編集'], ['delete', '削除'], ['manage', 'アプリ管理']]
+  return (
+    <div className="settings-body stack">
+      <p className="muted small">組織の管理者とアプリの作成者は、常にすべての権限を持ちます。複数の行に該当する場合は権限が合算されます。</p>
+      <div className="table-wrap">
+        <table className="table">
+          <thead>
+            <tr>
+              <th>対象</th>
+              {cols.map(([, l]) => (
+                <th key={l} className="center">{l}</th>
+              ))}
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {perms.map((p, i) => (
+              <tr key={i}>
+                <td>
+                  <SubjectSelect entry={p} onChange={(e) => setP(i, e as Partial<PermEntry>)} />
+                </td>
+                {cols.map(([k]) => (
+                  <td key={k} className="center">
+                    <input type="checkbox" checked={!!p[k]} onChange={(e) => setP(i, { [k]: e.target.checked })} aria-label={String(k)} />
+                  </td>
+                ))}
+                <td>
+                  <button className="icon-btn" onClick={() => update({ permissions: perms.filter((_, j) => j !== i) })}>✕</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div>
+        <button className="btn small ghost" onClick={() => update({ permissions: [...perms, { type: 'group', id: null, view: true, add: false, edit: false, delete: false, manage: false }] })}>
+          ＋ 行を追加
+        </button>
+      </div>
+      <hr />
+      <div className="label-like">レコードの閲覧範囲（アプリ管理者以外）</div>
+      {(
+        [
+          ['all', 'すべてのレコード'],
+          ['creator', '自分が作成したレコードと、作業者になっているレコードのみ'],
+          ['creator_group', '同じグループのメンバーが作成したレコードと、作業者になっているレコード'],
+        ] as const
+      ).map(([k, l]) => (
+        <label key={k} className="check">
+          <input type="radio" name="record_access" checked={settings.record_access === k} onChange={() => update({ record_access: k })} /> {l}
+        </label>
+      ))}
+    </div>
+  )
+}
+
+// ============================================================
+// プロセス管理
+// ============================================================
+
+function WorkflowEditor({ app, fields, settings, update }: { app: AppDef; fields: Field[]; settings: AppSettings; update: (s: Partial<AppSettings>) => void }) {
+  const { members, groups } = useTenant()
+  const wf = settings.workflow
+  const setWf = (p: Partial<typeof wf>) => update({ workflow: { ...wf, ...p } })
+  const userFields = fields.filter((f) => f.type === 'user')
+  const condFields = fields.filter((f) => f.type !== 'section')
+  const fakeApp = useMemo(() => ({ ...app, fields, settings }), [app, fields, settings])
+
+  const setStatus = (i: number, s: StatusDef) => {
+    const old = wf.statuses[i].name
+    const statuses = wf.statuses.map((x, j) => (j === i ? s : x))
+    const actions = wf.actions.map((a) => ({ ...a, from: a.from === old ? s.name : a.from, to: a.to === old ? s.name : a.to }))
+    setWf({ statuses, actions })
+  }
+  const setAction = (i: number, a: Partial<ActionDef>) => setWf({ actions: wf.actions.map((x, j) => (j === i ? { ...x, ...a } : x)) })
+  const moveStatus = (i: number, d: number) => {
+    const s = [...wf.statuses]
+    const [x] = s.splice(i, 1)
+    s.splice(i + d, 0, x)
+    setWf({ statuses: s })
+  }
+
+  return (
+    <div className="settings-body stack">
+      <label className="check">
+        <input type="checkbox" checked={wf.enabled} onChange={(e) => setWf({ enabled: e.target.checked })} />
+        プロセス管理（ステータス・承認フロー）を有効にする
+      </label>
+      <p className="muted small">
+        レコード作成時は先頭のステータスになります。各ステータスの「作業者」がアクションを実行してレコードを次のステータスへ進めます。
+        同じステータスから複数のアクションを作り、条件を設定すると分岐できます。
+      </p>
+
+      <h3>ステータス</h3>
+      {wf.statuses.map((s, i) => (
+        <div key={i} className="wf-row">
+          <span className="wf-num">{i + 1}</span>
+          <input value={s.name} onChange={(e) => setStatus(i, { ...s, name: e.target.value })} placeholder="ステータス名" />
+          <span className="muted small">作業者</span>
+          <select value={s.assignee.type} onChange={(e) => setStatus(i, { ...s, assignee: { type: e.target.value, value: null } })}>
+            <option value="none">なし（編集権限があれば誰でも）</option>
+            <option value="creator">作成者</option>
+            <option value="user">ユーザー指定</option>
+            <option value="group">グループ指定</option>
+            <option value="field">ユーザー選択フィールドの値</option>
+          </select>
+          {s.assignee.type === 'user' && (
+            <select value={s.assignee.value ?? ''} onChange={(e) => setStatus(i, { ...s, assignee: { ...s.assignee, value: e.target.value } })}>
+              <option value="">選択…</option>
+              {members.map((m) => (
+                <option key={m.id} value={m.id}>{m.name}</option>
+              ))}
+            </select>
+          )}
+          {s.assignee.type === 'group' && (
+            <select value={s.assignee.value ?? ''} onChange={(e) => setStatus(i, { ...s, assignee: { ...s.assignee, value: e.target.value } })}>
+              <option value="">選択…</option>
+              {groups.map((g) => (
+                <option key={g.id} value={g.id}>{g.name}</option>
+              ))}
+            </select>
+          )}
+          {s.assignee.type === 'field' && (
+            <select value={s.assignee.value ?? ''} onChange={(e) => setStatus(i, { ...s, assignee: { ...s.assignee, value: e.target.value } })}>
+              <option value="">選択…</option>
+              {userFields.map((f) => (
+                <option key={f.code} value={f.code}>{f.label}</option>
+              ))}
+            </select>
+          )}
+          <button className="icon-btn" onClick={() => moveStatus(i, -1)} disabled={i === 0}>↑</button>
+          <button className="icon-btn" onClick={() => moveStatus(i, 1)} disabled={i === wf.statuses.length - 1}>↓</button>
+          <button
+            className="icon-btn"
+            onClick={() => setWf({ statuses: wf.statuses.filter((_, j) => j !== i), actions: wf.actions.filter((a) => a.from !== s.name && a.to !== s.name) })}
+          >
+            ✕
+          </button>
+        </div>
+      ))}
+      <div>
+        <button
+          className="btn small ghost"
+          onClick={() => {
+            let n = wf.statuses.length + 1
+            while (wf.statuses.some((s) => s.name === `ステータス${n}`)) n++
+            setWf({ statuses: [...wf.statuses, { name: `ステータス${n}`, assignee: { type: 'none' } }] })
+          }}
+        >
+          ＋ ステータスを追加
+        </button>
+      </div>
+
+      <h3>アクション</h3>
+      {wf.actions.map((a, i) => (
+        <div key={i} className="wf-action">
+          <div className="row tight wrap">
+            <input value={a.name} onChange={(e) => setAction(i, { name: e.target.value })} placeholder="ボタン名（例: 承認する）" />
+            <select value={a.from} onChange={(e) => setAction(i, { from: e.target.value })}>
+              {wf.statuses.map((s) => (
+                <option key={s.name}>{s.name}</option>
+              ))}
+            </select>
+            →
+            <select value={a.to} onChange={(e) => setAction(i, { to: e.target.value })}>
+              {wf.statuses.map((s) => (
+                <option key={s.name}>{s.name}</option>
+              ))}
+            </select>
+            <select value={a.executor} onChange={(e) => setAction(i, { executor: e.target.value })}>
+              <option value="assignee">実行者: 作業者</option>
+              <option value="creator">実行者: 作成者</option>
+              <option value="anyone">実行者: 編集権限のある人</option>
+            </select>
+            <button className="icon-btn" onClick={() => setWf({ actions: wf.actions.filter((_, j) => j !== i) })}>✕</button>
+          </div>
+          <div className="row tight wrap small">
+            <span className="muted">条件:</span>
+            <select
+              value={a.condition?.field ?? ''}
+              onChange={(e) => setAction(i, { condition: e.target.value ? { field: e.target.value, op: 'eq', value: '' } : null })}
+            >
+              <option value="">なし（常に実行可）</option>
+              {condFields.map((f) => (
+                <option key={f.code} value={f.code}>{f.label}</option>
+              ))}
+            </select>
+            {a.condition && (
+              <>
+                <select value={a.condition.op} onChange={(e) => setAction(i, { condition: { ...a.condition!, op: e.target.value } })}>
+                  {(fieldKind(fakeApp, a.condition.field) === 'num'
+                    ? [['eq', '＝'], ['ne', '≠'], ['gte', '以上'], ['lte', '以下'], ['gt', 'より大きい'], ['lt', '未満']]
+                    : [['eq', '等しい'], ['ne', '等しくない'], ['contains', '含む'], ['empty', '空'], ['not_empty', '空でない']]
+                  ).map(([k, l]) => (
+                    <option key={k} value={k}>{l}</option>
+                  ))}
+                </select>
+                {!['empty', 'not_empty'].includes(a.condition.op) && (
+                  <input
+                    value={String(a.condition.value ?? '')}
+                    onChange={(e) => {
+                      const num = fieldKind(fakeApp, a.condition!.field) === 'num'
+                      const v = e.target.value
+                      setAction(i, { condition: { ...a.condition!, value: num && v !== '' && !Number.isNaN(Number(v)) ? Number(v) : v } })
+                    }}
+                    placeholder="値"
+                  />
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      ))}
+      <div>
+        <button
+          className="btn small ghost"
+          disabled={wf.statuses.length < 2}
+          onClick={() =>
+            setWf({
+              actions: [
+                ...wf.actions,
+                { id: `a${Date.now().toString(36)}`, name: '次へ進む', from: wf.statuses[0].name, to: wf.statuses[1].name, executor: 'assignee', condition: null },
+              ],
+            })
+          }
+        >
+          ＋ アクションを追加
+        </button>
+      </div>
+    </div>
+  )
+}

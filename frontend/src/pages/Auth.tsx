@@ -1,0 +1,160 @@
+import { useEffect, useState } from 'react'
+import { errorMessage, get, post } from '../api'
+import { ErrorBox } from '../components/ui'
+import { navigate } from '../router'
+import { useSession } from '../session'
+import type { Me } from '../types'
+
+function AuthShell({ children, title }: { children: React.ReactNode; title: string }) {
+  return (
+    <div className="auth-page">
+      <div className="auth-card">
+        <div className="brand big">
+          <span className="logo">現</span>現場OS
+        </div>
+        <p className="muted tagline">誰でも、無料で、業務アプリを。</p>
+        <h2>{title}</h2>
+        {children}
+      </div>
+    </div>
+  )
+}
+
+export function Login() {
+  const { setMe } = useSession()
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    setError(null)
+    try {
+      const me = await post<Me>('/auth/login', { email, password })
+      setMe(me)
+      navigate(me.tenants[0] ? `/t/${me.tenants[0].id}` : '/')
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <AuthShell title="ログイン">
+      <form onSubmit={submit} className="stack">
+        <ErrorBox error={error} />
+        <label>
+          メールアドレス
+          <input type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+        </label>
+        <label>
+          パスワード
+          <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+        </label>
+        <button className="btn primary block" disabled={busy}>{busy ? 'ログイン中…' : 'ログイン'}</button>
+      </form>
+      <p className="center small">
+        アカウントをお持ちでない方は <a href="#/signup">新規登録（無料）</a>
+      </p>
+    </AuthShell>
+  )
+}
+
+export function Signup({ invite }: { invite?: string }) {
+  const { setMe, me } = useSession()
+  const [form, setForm] = useState({ name: '', email: '', password: '', tenant_name: '' })
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [inviteInfo, setInviteInfo] = useState<{ tenant_name: string } | null>(null)
+
+  useEffect(() => {
+    if (!invite) return
+    get(`/invites/${invite}`)
+      .then(setInviteInfo)
+      .catch((e) => setError(errorMessage(e)))
+  }, [invite])
+
+  const acceptAsMe = async () => {
+    setBusy(true)
+    try {
+      const r = await post(`/invites/${invite}/accept`)
+      const m = await get<Me>('/me')
+      setMe(m)
+      navigate(`/t/${r.tenant_id}`)
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    setError(null)
+    try {
+      const m = await post<Me>('/auth/signup', { ...form, invite })
+      setMe(m)
+      navigate(`/t/${m.tenants[m.tenants.length - 1].id}`)
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value })
+
+  if (invite && me) {
+    return (
+      <AuthShell title="組織への招待">
+        <ErrorBox error={error} />
+        {inviteInfo && (
+          <>
+            <p>
+              <b>{inviteInfo.tenant_name}</b> に招待されています。{me.user.name} さんとして参加しますか？
+            </p>
+            <button className="btn primary block" onClick={acceptAsMe} disabled={busy}>参加する</button>
+          </>
+        )}
+        <p className="center small"><a href="#/">戻る</a></p>
+      </AuthShell>
+    )
+  }
+
+  return (
+    <AuthShell title={invite ? '招待されたアカウントを作成' : '新規登録（無料）'}>
+      {inviteInfo && (
+        <p className="info-box">
+          <b>{inviteInfo.tenant_name}</b> に参加します
+        </p>
+      )}
+      <form onSubmit={submit} className="stack">
+        <ErrorBox error={error} />
+        <label>
+          お名前（表示名）
+          <input value={form.name} onChange={set('name')} required maxLength={100} autoComplete="name" />
+        </label>
+        <label>
+          メールアドレス
+          <input type="email" value={form.email} onChange={set('email')} required autoComplete="email" />
+        </label>
+        <label>
+          パスワード（8文字以上）
+          <input type="password" value={form.password} onChange={set('password')} required minLength={8} autoComplete="new-password" />
+        </label>
+        {!invite && (
+          <label>
+            組織名（任意）
+            <input value={form.tenant_name} onChange={set('tenant_name')} maxLength={100} placeholder="例: 株式会社サンプル" />
+          </label>
+        )}
+        <button className="btn primary block" disabled={busy}>{busy ? '登録中…' : '登録してはじめる'}</button>
+      </form>
+      <p className="center small">
+        すでにアカウントをお持ちの方は <a href="#/login">ログイン</a>
+        {invite && '（ログイン後にこのリンクを再度開いてください）'}
+      </p>
+    </AuthShell>
+  )
+}
