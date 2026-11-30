@@ -283,6 +283,7 @@ function History({ app, aid, rid }: { app: AppDef; aid: number; rid: number }) {
     if (v === null || v === undefined || v === '' || (Array.isArray(v) && !v.length)) return '（空）'
     if (f?.type === 'user') return (v as string[]).map(userName).join(', ')
     if (f?.type === 'file') return (v as { name: string }[]).map((x) => x.name).join(', ')
+    if (f?.type === 'table') return `${(v as unknown[]).length}行`
     if (Array.isArray(v)) return v.join(', ')
     const s = String(v)
     return s.length > 80 ? s.slice(0, 80) + '…' : s

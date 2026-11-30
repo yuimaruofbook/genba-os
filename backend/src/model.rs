@@ -14,8 +14,13 @@ use crate::{
 
 pub const FIELD_TYPES: &[&str] = &[
     "text", "textarea", "number", "date", "datetime", "radio", "checkbox", "dropdown", "user", "file",
-    "lookup", "calc", "section",
+    "lookup", "calc", "section", "table",
 ];
+
+/// テーブル（明細）の中で使えるフィールドタイプ
+pub const TABLE_SUB_TYPES: &[&str] =
+    &["text", "textarea", "number", "date", "datetime", "radio", "checkbox", "dropdown", "user", "calc"];
+pub const MAX_TABLE_ROWS: usize = 200;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Field {
@@ -43,6 +48,9 @@ pub struct Field {
     pub decimals: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// テーブル（明細）の列定義
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<Field>,
 }
 
 impl Field {
@@ -271,57 +279,89 @@ pub fn list_apps(conn: &Connection, tid: &str) -> AppResult<Vec<AppRow>> {
     Ok(rows)
 }
 
+fn check_field_common(f: &Field, codes: &mut HashSet<String>) -> Result<(), String> {
+    if !is_valid_code(&f.code) {
+        return Err(format!(
+            "フィールドコード「{}」が不正です（半角英字で始まり、半角英数字と_のみ）",
+            f.code
+        ));
+    }
+    if f.code.starts_with("__") {
+        return Err(format!("フィールドコード「{}」は予約されています", f.code));
+    }
+    if !codes.insert(f.code.clone()) {
+        return Err(format!("フィールドコード「{}」が重複しています", f.code));
+    }
+    if f.label.trim().is_empty() || f.label.chars().count() > 128 {
+        return Err(format!("「{}」のフィールド名を1〜128文字で入力してください", f.code));
+    }
+    if matches!(f.ftype.as_str(), "radio" | "dropdown" | "checkbox") {
+        if f.options.is_empty() {
+            return Err(format!("「{}」の選択肢を1つ以上設定してください", f.label));
+        }
+        let set: HashSet<_> = f.options.iter().collect();
+        if set.len() != f.options.len() || f.options.iter().any(|o| o.trim().is_empty()) {
+            return Err(format!("「{}」の選択肢に空欄または重複があります", f.label));
+        }
+    }
+    Ok(())
+}
+
+fn check_calc(f: &Field, numeric: &HashSet<String>, scope: &str) -> Result<(), String> {
+    let src = f.expression.as_deref().unwrap_or("");
+    let e = calc::parse(src).map_err(|m| format!("「{}」の計算式: {m}", f.label))?;
+    let mut rs = Vec::new();
+    calc::refs(&e, &mut rs);
+    for r in rs {
+        if !numeric.contains(&r) {
+            return Err(format!("「{}」の計算式: 「{r}」は、{scope}にある数値・計算フィールドのコードではありません", f.label));
+        }
+    }
+    Ok(())
+}
+
 /// フォーム定義の検証
 pub fn validate_fields(fields: &[Field]) -> Result<(), String> {
     if fields.len() > 300 {
         return Err("フィールドは300個までです".into());
     }
     let mut codes = HashSet::new();
-    let mut numeric: HashSet<&str> = HashSet::new();
+    // 計算式から参照できるもの（上にある数値・計算フィールド、テーブル列の合計 "table.col"）
+    let mut numeric: HashSet<String> = HashSet::new();
     for f in fields {
-        if !is_valid_code(&f.code) {
-            return Err(format!(
-                "フィールドコード「{}」が不正です（半角英字で始まり、半角英数字と_のみ）",
-                f.code
-            ));
-        }
-        if f.code.starts_with('_') && f.code.starts_with("__") {
-            return Err(format!("フィールドコード「{}」は予約されています", f.code));
-        }
-        if !codes.insert(f.code.as_str()) {
-            return Err(format!("フィールドコード「{}」が重複しています", f.code));
-        }
-        if f.label.trim().is_empty() || f.label.chars().count() > 128 {
-            return Err(format!("「{}」のフィールド名を1〜128文字で入力してください", f.code));
-        }
+        check_field_common(f, &mut codes)?;
         if !FIELD_TYPES.contains(&f.ftype.as_str()) {
             return Err(format!("未対応のフィールドタイプです: {}", f.ftype));
-        }
-        if matches!(f.ftype.as_str(), "radio" | "dropdown" | "checkbox") {
-            if f.options.is_empty() {
-                return Err(format!("「{}」の選択肢を1つ以上設定してください", f.label));
-            }
-            let set: HashSet<_> = f.options.iter().collect();
-            if set.len() != f.options.len() || f.options.iter().any(|o| o.trim().is_empty()) {
-                return Err(format!("「{}」の選択肢に空欄または重複があります", f.label));
-            }
         }
         if f.unique && !matches!(f.ftype.as_str(), "text" | "number" | "date" | "lookup") {
             return Err(format!("「{}」には重複禁止を設定できません", f.label));
         }
         if f.ftype == "calc" {
-            let src = f.expression.as_deref().unwrap_or("");
-            let e = calc::parse(src).map_err(|m| format!("「{}」の計算式: {m}", f.label))?;
-            let mut rs = Vec::new();
-            calc::refs(&e, &mut rs);
-            for r in rs {
-                if !numeric.contains(r.as_str()) {
-                    return Err(format!(
-                        "「{}」の計算式: 「{r}」は、この項目より上にある数値・計算フィールドのコードではありません",
-                        f.label
-                    ));
+            check_calc(f, &numeric, "この項目より上")?;
+        }
+        if f.ftype == "table" {
+            if f.fields.is_empty() || f.fields.len() > 50 {
+                return Err(format!("テーブル「{}」には列を1〜50個設定してください", f.label));
+            }
+            let mut row_numeric: HashSet<String> = HashSet::new();
+            for sf in &f.fields {
+                check_field_common(sf, &mut codes)?;
+                if !TABLE_SUB_TYPES.contains(&sf.ftype.as_str()) {
+                    return Err(format!("テーブル「{}」に「{}」型の列は追加できません", f.label, sf.ftype));
+                }
+                if sf.unique {
+                    return Err(format!("テーブルの列「{}」には重複禁止を設定できません", sf.label));
+                }
+                if sf.ftype == "calc" {
+                    check_calc(sf, &row_numeric, "同じ行の左側")?;
+                }
+                if sf.is_number() {
+                    row_numeric.insert(sf.code.clone());
+                    numeric.insert(format!("{}.{}", f.code, sf.code));
                 }
             }
+        } else if !f.fields.is_empty() {
+            return Err(format!("「{}」に列定義は設定できません", f.label));
         }
         if f.ftype == "lookup" {
             let l = f.lookup.as_ref().ok_or_else(|| format!("「{}」のルックアップ設定がありません", f.label))?;
@@ -335,7 +375,7 @@ pub fn validate_fields(fields: &[Field]) -> Result<(), String> {
             }
         }
         if f.is_number() {
-            numeric.insert(f.code.as_str());
+            numeric.insert(f.code.clone());
         }
     }
     // ルックアップのコピー先が存在するか
@@ -343,7 +383,7 @@ pub fn validate_fields(fields: &[Field]) -> Result<(), String> {
         if let Some(l) = &f.lookup {
             for c in &l.copies {
                 match fields.iter().find(|x| x.code == c.to) {
-                    Some(t) if t.has_value() && t.ftype != "calc" && t.ftype != "lookup" && t.code != f.code => {}
+                    Some(t) if t.has_value() && !matches!(t.ftype.as_str(), "calc" | "lookup" | "table") && t.code != f.code => {}
                     _ => return Err(format!("「{}」のルックアップ: コピー先「{}」が不正です", f.label, c.to)),
                 }
             }
@@ -425,12 +465,15 @@ pub fn value_text(v: &Value) -> String {
         Value::Array(a) => a
             .iter()
             .map(|x| match x {
-                Value::Object(o) => o.get("name").map(value_text).unwrap_or_default(),
+                // 添付ファイル（id+name）はファイル名、テーブルの行はセルの値
+                Value::Object(o) if o.contains_key("id") && o.contains_key("name") => o.get("name").map(value_text).unwrap_or_default(),
+                Value::Object(_) => value_text(x),
                 other => value_text(other),
             })
             .collect::<Vec<_>>()
             .join("\n"),
-        Value::Object(_) => v.to_string(),
+        // テーブルの行: 各セルの値をスペース区切りで
+        Value::Object(o) => o.values().map(value_text).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "),
     }
 }
 

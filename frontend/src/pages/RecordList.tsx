@@ -30,7 +30,7 @@ function buildCols(app: AppDef, codes: string[]): Col[] {
 }
 
 function defaultColumns(app: AppDef): string[] {
-  const cols = app.fields.filter((f) => !['section', 'textarea', 'file'].includes(f.type)).slice(0, 7).map((f) => f.code)
+  const cols = app.fields.filter((f) => !['section', 'textarea', 'file', 'table'].includes(f.type)).slice(0, 7).map((f) => f.code)
   if (app.settings.workflow.enabled) cols.push('$status', '$assignee')
   cols.push('$updated_at')
   return cols
@@ -533,7 +533,7 @@ function ViewEditor({ app, view, initialFilters, onClose, onSaved }: { app: AppD
 
 function BulkEdit({ app, ids, onClose, onDone }: { app: AppDef; ids: number[]; onClose: () => void; onDone: (n: number) => void }) {
   const { tid } = useTenant()
-  const editable = app.fields.filter((f) => !['section', 'calc', 'file', 'lookup'].includes(f.type))
+  const editable = app.fields.filter((f) => !['section', 'calc', 'file', 'lookup', 'table'].includes(f.type))
   const [code, setCode] = useState(editable[0]?.code ?? '')
   const [value, setValue] = useState<any>('')
   const [error, setError] = useState<string | null>(null)

@@ -98,6 +98,33 @@ export const TEMPLATES: Template[] = [
     },
   },
   {
+    key: 'quote',
+    name: '見積書（明細テーブル付き）',
+    icon: '🧾',
+    description: '明細行の小計を自動計算し、税込合計まで算出',
+    fields: [
+      { code: 'title', label: '件名', type: 'text', required: true },
+      { code: 'customer', label: '宛先', type: 'text', required: true, width: 'half' },
+      { code: 'issued_on', label: '発行日', type: 'date', width: 'half' },
+      {
+        code: 'items',
+        label: '明細',
+        type: 'table',
+        fields: [
+          { code: 'item', label: '品名', type: 'text', required: true },
+          { code: 'qty', label: '数量', type: 'number' },
+          { code: 'unit_price', label: '単価', type: 'number', unit: '円' },
+          { code: 'subtotal', label: '小計', type: 'calc', expression: 'qty * unit_price', unit: '円', decimals: 0 },
+        ],
+      },
+      { code: 'net', label: '小計', type: 'calc', expression: 'items.subtotal', unit: '円', decimals: 0, width: 'half' },
+      { code: 'total', label: '税込合計（10%）', type: 'calc', expression: 'ROUND(net * 1.1)', unit: '円', width: 'half' },
+      { code: 'status', label: '状況', type: 'dropdown', options: ['作成中', '提出済み', '受注', '失注'], default: '作成中' },
+      { code: 'note', label: '備考', type: 'textarea' },
+    ],
+    settings: { title_field: 'title' },
+  },
+  {
     key: 'project',
     name: '案件管理',
     icon: '📊',

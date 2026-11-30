@@ -68,7 +68,7 @@ export function parseExpr(src: string): Expr {
     }
     if (/[A-Za-z_]/.test(c)) {
       const st = i
-      while (i < s.length && /[A-Za-z0-9_]/.test(s[i])) i++
+      while (i < s.length && /[A-Za-z0-9_.]/.test(s[i])) i++
       const name = s.slice(st, i)
       if (peek() === '(') {
         i++
@@ -163,5 +163,19 @@ export function exprRefs(src: string): string[] {
     return out
   } catch {
     return []
+  }
+}
+
+/** 行内の計算（テーブルの計算列） */
+export function rowCalc(expr: string | undefined, row: Record<string, unknown>, decimals?: number): number | null {
+  try {
+    let r = evalExpr(parseExpr(expr ?? ''), (c) => {
+      const n = Number(String(row[c] ?? '').replace(/,/g, ''))
+      return Number.isNaN(n) ? 0 : n
+    })
+    if (r !== null && decimals !== undefined && decimals !== null) r = roundTo(r, decimals)
+    return r
+  } catch {
+    return null
   }
 }

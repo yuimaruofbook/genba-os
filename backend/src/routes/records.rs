@@ -160,7 +160,7 @@ pub fn target(app: &AppRow, code: &str) -> AppResult<(String, Kind)> {
             }
             if f.is_number() {
                 (format!("CAST(json_extract(records.data, '$.{code}') AS REAL)"), Kind::Num)
-            } else if f.is_array() {
+            } else if f.is_array() || f.ftype == "table" {
                 (format!("records.data, '$.{code}'"), Kind::Arr)
             } else {
                 (format!("json_extract(records.data, '$.{code}')"), Kind::Str)
@@ -202,6 +202,9 @@ pub fn cond_sql(app: &AppRow, tid: &str, c: &Condition, me: &str, ps: &mut Vec<S
     let (e, kind) = target(app, &c.field)?;
     let op = c.op.as_str();
     let bad_op = || bad(format!("条件の演算子「{op}」はこのフィールドに使えません"));
+    if app.field(&c.field).map(|f| f.ftype == "table").unwrap_or(false) && !matches!(op, "empty" | "not_empty") {
+        return Err(bad_op());
+    }
     // チェックボックス・ユーザー選択・作業者は record_multi（値ごとの索引表）で引く
     let multi = c.field == "$assignee" || app.field(&c.field).map(|f| f.ftype == "checkbox" || f.ftype == "user").unwrap_or(false);
     if kind == Kind::Arr && multi && matches!(op, "eq" | "ne" | "contains" | "not_contains" | "in" | "not_in") {
@@ -502,6 +505,74 @@ pub fn normalize_one(f: &Field, raw: Option<&Value>) -> Result<Value, String> {
     }
 }
 
+/// 計算式の参照を数値にする。`table.col` はその列の全行合計
+fn number_of(values: &Map<String, Value>, code: &str) -> f64 {
+    match code.split_once('.') {
+        Some((t, col)) => values
+            .get(t)
+            .and_then(|v| v.as_array())
+            .map(|rows| rows.iter().filter_map(|r| r.get(col).and_then(|x| x.as_f64())).sum())
+            .unwrap_or(0.0),
+        None => values.get(code).and_then(|v| v.as_f64()).unwrap_or(0.0),
+    }
+}
+
+/// テーブル（明細）の値を検証・正規化する。行は列コード→値のオブジェクト
+fn normalize_table(f: &Field, raw: &Value, members: &HashSet<String>) -> Result<Value, String> {
+    let rows = match raw {
+        Value::Null => return Ok(Value::Array(vec![])),
+        Value::Array(a) => a,
+        Value::String(s) if s.trim().is_empty() => return Ok(Value::Array(vec![])),
+        // CSV 取込では JSON 文字列で受け取る
+        Value::String(s) => return normalize_table(f, &serde_json::from_str(s).map_err(|_| "テーブルの値は JSON 配列で指定してください".to_string())?, members),
+        _ => return Err("テーブルの値は行の配列で指定してください".into()),
+    };
+    if rows.len() > crate::model::MAX_TABLE_ROWS {
+        return Err(format!("テーブルは{}行までです", crate::model::MAX_TABLE_ROWS));
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let n = i + 1;
+        let obj = row.as_object().ok_or_else(|| format!("{n}行目の形式が不正です"))?;
+        // 何も入力されていない行は保存しない（必須チェックの対象外）
+        if f.fields.iter().filter(|sf| sf.ftype != "calc").all(|sf| obj.get(&sf.code).map(is_empty_value).unwrap_or(true)) {
+            continue;
+        }
+        let mut r = Map::new();
+        for sf in f.fields.iter().filter(|sf| sf.ftype != "calc") {
+            let v = normalize_one(sf, obj.get(&sf.code)).map_err(|m| format!("{n}行目「{}」: {m}", sf.label))?;
+            if sf.required && is_empty_value(&v) {
+                return Err(format!("{n}行目「{}」: 必須項目です", sf.label));
+            }
+            if sf.ftype == "user" {
+                if let Value::Array(a) = &v {
+                    if a.iter().any(|u| !members.contains(u.as_str().unwrap_or(""))) {
+                        return Err(format!("{n}行目「{}」: 組織のメンバーではないユーザーが含まれています", sf.label));
+                    }
+                }
+            }
+            r.insert(sf.code.clone(), v);
+        }
+        // 行内の計算
+        for sf in f.fields.iter().filter(|sf| sf.ftype == "calc") {
+            let v = sf
+                .expression
+                .as_deref()
+                .and_then(|src| calc::parse(src).ok())
+                .and_then(|e| calc::eval(&e, &|code: &str| r.get(code).and_then(|v| v.as_f64()).unwrap_or(0.0)))
+                .map(|x| match sf.decimals {
+                    Some(d) => calc::round_to(x, d.min(10) as i32),
+                    None => x,
+                })
+                .map(num_value)
+                .unwrap_or(Value::Null);
+            r.insert(sf.code.clone(), v);
+        }
+        out.push(Value::Object(r));
+    }
+    Ok(Value::Array(out))
+}
+
 fn json_to_sql(v: &Value) -> Sql {
     match v {
         Value::Number(n) => n.as_i64().map(Sql::Integer).unwrap_or_else(|| Sql::Real(n.as_f64().unwrap_or(0.0))),
@@ -522,6 +593,19 @@ pub fn prepare_values(
     let has_err = |errs: &Vec<FieldError>, code: &str| errs.iter().any(|e| e.field == code);
 
     for f in app.fields.iter().filter(|f| f.has_value() && f.ftype != "calc") {
+        if f.ftype == "table" {
+            let raw = match input.get(&f.code) {
+                Some(v) => v.clone(),
+                None => existing.and_then(|r| r.data.get(&f.code).cloned()).unwrap_or(Value::Array(vec![])),
+            };
+            match normalize_table(f, &raw, &sc.members) {
+                Ok(v) => {
+                    out.insert(f.code.clone(), v);
+                }
+                Err(m) => errs.push(FieldError::new(&f.code, m)),
+            }
+            continue;
+        }
         let raw = match input.get(&f.code) {
             Some(v) => Some(v.clone()),
             None => match existing {
@@ -640,7 +724,7 @@ pub fn prepare_values(
             .expression
             .as_deref()
             .and_then(|src| calc::parse(src).ok())
-            .and_then(|e| calc::eval(&e, &|code: &str| out.get(code).and_then(|v| v.as_f64()).unwrap_or(0.0)))
+            .and_then(|e| calc::eval(&e, &|code: &str| number_of(&out, code)))
             .map(|n| match f.decimals {
                 Some(d) => calc::round_to(n, d.min(10) as i32),
                 None => n,

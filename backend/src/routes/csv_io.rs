@@ -69,7 +69,9 @@ pub async fn export(
                 let mut line = vec![r.id.to_string()];
                 for f in &fields {
                     let v = r.data.get(&f.code).cloned().unwrap_or(Value::Null);
-                    let t = if f.ftype == "user" {
+                    let t = if f.ftype == "table" {
+                        if v.as_array().map(|a| a.is_empty()).unwrap_or(true) { String::new() } else { v.to_string() }
+                    } else if f.ftype == "user" {
                         v.as_array()
                             .map(|a| a.iter().filter_map(|x| x.as_str()).map(user).collect::<Vec<_>>().join("\n"))
                             .unwrap_or_default()

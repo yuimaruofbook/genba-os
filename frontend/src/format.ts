@@ -46,6 +46,7 @@ export const FIELD_TYPE_LABELS: Record<string, string> = {
   lookup: 'ルックアップ',
   calc: '計算',
   section: 'グループ見出し',
+  table: 'テーブル（明細）',
 }
 
 export const FIELD_TYPE_ICONS: Record<string, string> = {
@@ -62,6 +63,7 @@ export const FIELD_TYPE_ICONS: Record<string, string> = {
   lookup: '🔗',
   calc: 'ƒx',
   section: '§',
+  table: '▦',
 }
 
 export const SYSTEM_FIELDS = [

@@ -5,6 +5,7 @@
 //!   基本 := 数値 | フィールドコード | 関数名 '(' 引数, ... ')' | '(' 式 ')'
 //! 関数: SUM, MIN, MAX, ABS, ROUND(x[, 桁]), FLOOR, CEIL
 //! 空のフィールドは 0 として扱う。0除算などは結果が空になる。
+//! `テーブルコード.列コード` はテーブル全行のその列の合計を表す（例: `SUM(items.amount)` や `items.amount * 1.1`）。
 
 #[derive(Debug, Clone)]
 pub enum Expr {
@@ -98,7 +99,9 @@ impl<'a> P<'a> {
             }
             Some(c) if c.is_ascii_alphabetic() || c == b'_' => {
                 let st = self.i;
-                while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_') {
+                while self.i < self.s.len()
+                    && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_' || self.s[self.i] == b'.')
+                {
                     self.i += 1;
                 }
                 let name = std::str::from_utf8(&self.s[st..self.i]).unwrap_or("").to_string();
@@ -235,5 +238,8 @@ mod tests {
         assert!(parse("FOO(1)").is_err());
         assert_eq!(eval(&parse("1/0").unwrap(), &get), None);
         assert_eq!(eval(&parse("SUM(1,2,3) * (2+1)").unwrap(), &get), Some(18.0));
+        let mut rs = Vec::new();
+        refs(&parse("SUM(items.amount) * 1.1").unwrap(), &mut rs);
+        assert_eq!(rs, vec!["items.amount".to_string()]);
     }
 }

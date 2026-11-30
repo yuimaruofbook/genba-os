@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { api, errorMessage, get, qs } from '../api'
+import { rowCalc } from '../calc'
 import { fmtDateTime, fmtNumber, fmtSize } from '../format'
 import { useTenant } from '../session'
 import type { Field, FileRef, RecordData, Values } from '../types'
@@ -35,6 +36,34 @@ export function FieldValue({ field, value }: { field: Field; value: any }) {
           ))}
         </span>
       )
+    case 'table': {
+      const rows = value as Values[]
+      const cols = field.fields ?? []
+      return (
+        <div className="subtable-wrap">
+          <table className="subtable">
+            <thead>
+              <tr>
+                {cols.map((c) => (
+                  <th key={c.code}>{c.label}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r, i) => (
+                <tr key={i}>
+                  {cols.map((c) => (
+                    <td key={c.code} className={c.type === 'number' || c.type === 'calc' ? 'num' : ''}>
+                      <FieldValue field={c} value={r[c.code]} />
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )
+    }
     case 'file':
       return (
         <span className="files">
@@ -68,6 +97,8 @@ export function cellText(field: Field, value: any, userName: (id: string) => str
       return (value as string[]).map(userName).join(', ')
     case 'file':
       return (value as FileRef[]).map((f) => f.name).join(', ')
+    case 'table':
+      return Array.isArray(value) && value.length ? `${value.length}行` : ''
     case 'datetime':
       return String(value).replace('T', ' ')
     default:
@@ -172,6 +203,8 @@ export function FieldInput({ field, value, onChange, appId, error, onLookup }: I
       return <FileInput tid={tid} appId={appId} value={Array.isArray(value) ? value : []} onChange={onChange} />
     case 'lookup':
       return <LookupInput field={field} value={value ?? ''} onChange={onChange} onLookup={onLookup} error={error} />
+    case 'table':
+      return <TableInput field={field} value={Array.isArray(value) ? value : []} onChange={onChange} appId={appId} />
     default:
       return null
   }
@@ -269,6 +302,50 @@ function LookupInput({ field, value, onChange, onLookup, error }: { field: Field
           ))}
         </div>
       )}
+    </div>
+  )
+}
+
+function TableInput({ field, value, onChange, appId }: { field: Field; value: Values[]; onChange: (v: Values[]) => void; appId: number }) {
+  const cols = field.fields ?? []
+  const setCell = (i: number, code: string, v: unknown) => onChange(value.map((r, j) => (j === i ? { ...r, [code]: v } : r)))
+  return (
+    <div className="subtable-wrap" id={`f_${field.code}`}>
+      <table className="subtable edit">
+        <thead>
+          <tr>
+            {cols.map((c) => (
+              <th key={c.code}>
+                {c.label}
+                {c.required && <span className="req">*</span>}
+              </th>
+            ))}
+            <th aria-label="操作"></th>
+          </tr>
+        </thead>
+        <tbody>
+          {value.map((r, i) => (
+            <tr key={i}>
+              {cols.map((c) => (
+                <td key={c.code} className={c.type === 'calc' ? 'num' : ''}>
+                  {c.type === 'calc' ? (
+                    fmtNumber(rowCalc(c.expression, r, c.decimals), c) || '—'
+                  ) : (
+                    <FieldInput field={c} value={r[c.code] ?? (['checkbox', 'user'].includes(c.type) ? [] : '')} onChange={(v) => setCell(i, c.code, v)} appId={appId} />
+                  )}
+                </td>
+              ))}
+              <td className="row-actions">
+                <button type="button" className="icon-btn" title="下に行を追加" onClick={() => onChange([...value.slice(0, i + 1), {}, ...value.slice(i + 1)])}>＋</button>
+                <button type="button" className="icon-btn" title="行を削除" onClick={() => onChange(value.filter((_, j) => j !== i))}>✕</button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <button type="button" className="btn small ghost" onClick={() => onChange([...value, {}])} disabled={value.length >= 200}>
+        ＋ 行を追加
+      </button>
     </div>
   )
 }

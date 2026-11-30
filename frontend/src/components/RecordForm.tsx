@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { ApiError, errorMessage, post, put } from '../api'
-import { evalExpr, parseExpr, roundTo } from '../calc'
+import { evalExpr, parseExpr, roundTo, rowCalc } from '../calc'
 import { fmtNumber } from '../format'
 import { useTenant } from '../session'
 import type { AppDef, Field, RecordDetail, Values } from '../types'
@@ -13,6 +13,7 @@ export function initialValues(app: AppDef, from?: Values): Values {
     if (f.type === 'section' || f.type === 'calc') continue
     if (from && f.code in from) v[f.code] = f.type === 'file' ? [] : from[f.code]
     else if (f.default !== undefined && f.default !== null) v[f.code] = f.default
+    else if (f.type === 'table') v[f.code] = [{}]
     else v[f.code] = ['checkbox', 'user', 'file'].includes(f.type) ? [] : ''
   }
   return v
@@ -26,10 +27,22 @@ function calcPreview(app: AppDef, values: Values): Values {
       out[f.code] = values[f.code] === '' || Number.isNaN(n) ? null : n
     }
   }
+  // テーブル: 行内の計算列を評価し、`table.col` で列合計を参照できるようにする
+  const sums: Record<string, number> = {}
+  for (const f of app.fields.filter((x) => x.type === 'table')) {
+    const rows: Values[] = Array.isArray(values[f.code]) ? values[f.code] : []
+    for (const sf of f.fields ?? []) {
+      if (sf.type !== 'number' && sf.type !== 'calc') continue
+      sums[`${f.code}.${sf.code}`] = rows.reduce((acc, r) => {
+        const v = sf.type === 'calc' ? rowCalc(sf.expression, r, sf.decimals) : Number(String(r[sf.code] ?? '').replace(/,/g, ''))
+        return acc + (typeof v === 'number' && !Number.isNaN(v) ? v : 0)
+      }, 0)
+    }
+  }
   for (const f of app.fields.filter((x) => x.type === 'calc')) {
     try {
       const e = parseExpr(f.expression ?? '')
-      let r = evalExpr(e, (c) => (typeof out[c] === 'number' ? out[c] : 0))
+      let r = evalExpr(e, (c) => (c in sums ? sums[c] : typeof out[c] === 'number' ? out[c] : 0))
       if (r !== null && f.decimals !== undefined && f.decimals !== null) r = roundTo(r, f.decimals)
       out[f.code] = r
     } catch {

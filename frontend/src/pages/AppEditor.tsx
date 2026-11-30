@@ -11,7 +11,7 @@ import type { ActionDef, AppDef, AppSettings, AppSummary, Field, FieldType, Perm
 type Draft = Pick<AppDef, 'name' | 'description' | 'icon' | 'published' | 'fields' | 'settings'>
 type Tab = 'form' | 'general' | 'access' | 'workflow' | 'webhook'
 
-const PALETTE: FieldType[] = ['text', 'textarea', 'number', 'calc', 'date', 'datetime', 'radio', 'checkbox', 'dropdown', 'user', 'file', 'lookup', 'section']
+const PALETTE: FieldType[] = ['text', 'textarea', 'number', 'calc', 'date', 'datetime', 'radio', 'checkbox', 'dropdown', 'user', 'file', 'lookup', 'table', 'section']
 const ICONS = ['📄', '📝', '🏢', '💴', '📊', '📮', '📦', '🛠️', '🚚', '📅', '👥', '✅', '🏗️', '🧾', '🔧', '📈']
 
 function newCode(type: string, fields: Field[]) {
@@ -25,6 +25,15 @@ function newField(type: FieldType, fields: Field[]): Field {
   if (type === 'radio' || type === 'dropdown' || type === 'checkbox') f.options = ['選択肢1', '選択肢2', '選択肢3']
   if (type === 'calc') f.expression = ''
   if (type === 'lookup') f.lookup = { app_id: 0, key_field: '', copies: [] }
+  if (type === 'table') {
+    const n = f.code.split('_').pop()
+    f.fields = [
+      { code: `item_${n}`, label: '品名', type: 'text' },
+      { code: `qty_${n}`, label: '数量', type: 'number' },
+      { code: `price_${n}`, label: '単価', type: 'number' },
+      { code: `subtotal_${n}`, label: '小計', type: 'calc', expression: `qty_${n} * price_${n}` },
+    ]
+  }
   return f
 }
 
@@ -265,7 +274,13 @@ function FieldProps({
   const [origCode] = useState(f.code)
   const set = (p: Partial<Field>) => onChange({ ...f, ...p })
   const hasOptions = f.type === 'radio' || f.type === 'dropdown' || f.type === 'checkbox'
-  const above = fields.slice(0, index).filter((x) => x.type === 'number' || x.type === 'calc')
+  const above = [
+    ...fields.slice(0, index).filter((x) => x.type === 'number' || x.type === 'calc'),
+    ...fields
+      .slice(0, index)
+      .filter((x) => x.type === 'table')
+      .flatMap((t) => (t.fields ?? []).filter((c) => c.type === 'number' || c.type === 'calc').map((c) => ({ ...c, code: `${t.code}.${c.code}` }))),
+  ]
   let exprError: string | null = null
   if (f.type === 'calc') {
     try {
@@ -367,6 +382,7 @@ function FieldProps({
         </label>
       )}
       {f.type === 'lookup' && <LookupProps field={f} fields={fields} selfId={selfId} onChange={onChange} />}
+      {f.type === 'table' && <TableColumns field={f} allFields={fields} onChange={onChange} />}
       <div className="row">
         <button className="btn small ghost" onClick={onDuplicate}>複製</button>
         <button className="btn small danger" onClick={onRemove}>削除</button>
@@ -924,6 +940,74 @@ function WebhookEditor({ app, settings, update, dirty }: { app: AppDef; settings
           </table>
         </div>
       )}
+    </div>
+  )
+}
+
+const SUB_TYPES: FieldType[] = ['text', 'textarea', 'number', 'calc', 'date', 'datetime', 'dropdown', 'radio', 'checkbox', 'user']
+
+/** テーブルの列の編集 */
+function TableColumns({ field: f, allFields, onChange }: { field: Field; allFields: Field[]; onChange: (f: Field) => void }) {
+  const cols = f.fields ?? []
+  const set = (i: number, c: Partial<Field>) => onChange({ ...f, fields: cols.map((x, j) => (j === i ? { ...x, ...c } : x)) })
+  const used = new Set([...allFields.map((x) => x.code), ...allFields.flatMap((x) => (x.fields ?? []).map((c) => c.code))])
+  const add = () => {
+    let n = cols.length + 1
+    while (used.has(`col_${n}`)) n++
+    onChange({ ...f, fields: [...cols, { code: `col_${n}`, label: `列${n}`, type: 'text' }] })
+  }
+  const move = (i: number, d: number) => {
+    const next = [...cols]
+    const [x] = next.splice(i, 1)
+    next.splice(i + d, 0, x)
+    onChange({ ...f, fields: next })
+  }
+  return (
+    <div className="stack sub-panel">
+      <div className="label-like">列（左から順に表示）</div>
+      {cols.map((c, i) => {
+        const left = cols.slice(0, i).filter((x) => x.type === 'number' || x.type === 'calc')
+        return (
+          <div key={i} className="stack col-def">
+            <div className="row tight">
+              <input className="grow" value={c.label} onChange={(e) => set(i, { label: e.target.value })} aria-label="列名" />
+              <select value={c.type} onChange={(e) => set(i, { type: e.target.value as FieldType, options: ['radio', 'dropdown', 'checkbox'].includes(e.target.value) ? c.options ?? ['選択肢1', '選択肢2'] : undefined })} aria-label="型">
+                {SUB_TYPES.map((t) => (
+                  <option key={t} value={t}>{FIELD_TYPE_LABELS[t]}</option>
+                ))}
+              </select>
+              <button className="icon-btn" onClick={() => move(i, -1)} disabled={i === 0}>←</button>
+              <button className="icon-btn" onClick={() => move(i, 1)} disabled={i === cols.length - 1}>→</button>
+              <button className="icon-btn" onClick={() => onChange({ ...f, fields: cols.filter((_, j) => j !== i) })} disabled={cols.length <= 1}>✕</button>
+            </div>
+            <div className="row tight wrap small">
+              <input value={c.code} onChange={(e) => set(i, { code: e.target.value.replace(/[^A-Za-z0-9_]/g, '') })} aria-label="列のコード" style={{ width: 110 }} />
+              {c.type !== 'calc' && (
+                <label className="check">
+                  <input type="checkbox" checked={!!c.required} onChange={(e) => set(i, { required: e.target.checked })} /> 必須
+                </label>
+              )}
+              {(c.type === 'number' || c.type === 'calc') && <input value={c.unit ?? ''} onChange={(e) => set(i, { unit: e.target.value || undefined })} placeholder="単位" style={{ width: 60 }} />}
+              {c.type === 'calc' && (
+                <input
+                  className="grow"
+                  value={c.expression ?? ''}
+                  onChange={(e) => set(i, { expression: e.target.value })}
+                  placeholder={left.length ? `${left.map((x) => x.code).join(' * ')}` : '左側の数値列のコード'}
+                  aria-label="計算式"
+                />
+              )}
+            </div>
+            {['radio', 'dropdown', 'checkbox'].includes(c.type) && (
+              <textarea rows={2} value={(c.options ?? []).join('\n')} onChange={(e) => set(i, { options: e.target.value.split('\n') })} onBlur={() => set(i, { options: (c.options ?? []).map((o) => o.trim()).filter(Boolean) })} aria-label="選択肢（1行に1つ）" />
+            )}
+          </div>
+        )
+      })}
+      <button className="btn small ghost" onClick={add} disabled={cols.length >= 50}>＋ 列を追加</button>
+      <span className="help">
+        親フォームの計算フィールドから <code>{f.code}.列コード</code> で列の合計を参照できます（例: <code>{f.code}.{cols.find((c) => c.type === 'calc' || c.type === 'number')?.code ?? 'subtotal'} * 1.1</code>）
+      </span>
     </div>
   )
 }

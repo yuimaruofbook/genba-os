@@ -335,6 +335,17 @@ label.check { flex-direction: row; align-items: center; gap: 8px; font-weight: 4
 .notif-title { display: block; font-weight: 600; }
 .notif-body { display: block; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+/* ===== table field ===== */
+.subtable-wrap { width: 100%; overflow-x: auto; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; max-width: 100%; }
+.subtable { border-collapse: collapse; min-width: 100%; }
+.subtable th, .subtable td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; vertical-align: top; }
+.subtable th { background: var(--surface-2); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.subtable.edit td { padding: 3px; min-width: 110px; }
+.subtable.edit td input, .subtable.edit td select { width: 100%; }
+.subtable.edit td.num { vertical-align: middle; padding: 3px 8px; }
+.subtable .row-actions { min-width: 0 !important; white-space: nowrap; }
+.col-def { border: 1px solid var(--border); border-radius: 8px; padding: 6px; gap: 6px; background: var(--surface); }
+
 /* ===== kanban / calendar ===== */
 .kanban { display: flex; gap: 12px; overflow-x: auto; align-items: flex-start; padding-bottom: 8px; }
 .kanban-col { flex: 0 0 270px; background: var(--surface-2); border-radius: var(--radius); padding: 8px; display: flex; flex-direction: column; gap: 8px; min-height: 120px; border: 2px solid transparent; }

@@ -130,6 +130,32 @@ check "view filter" "$(echo "$r" | jq -r '.total')" 1
 req $A $CA POST /t/$TA/apps/$EA/records/$R1/comments '{"body":"確認お願いします","mentions":[]}' >/dev/null
 check "comment" "$(st)" 200
 
+# ---------- テーブル（明細） ----------
+QT='{"name":"見積","fields":[{"code":"title","label":"件名","type":"text"},
+ {"code":"items","label":"明細","type":"table","fields":[{"code":"item","label":"品名","type":"text","required":true},{"code":"qty","label":"数量","type":"number"},{"code":"price","label":"単価","type":"number"},{"code":"sub","label":"小計","type":"calc","expression":"qty * price"}]},
+ {"code":"net","label":"小計","type":"calc","expression":"items.sub"},{"code":"total","label":"税込","type":"calc","expression":"ROUND(net * 1.1)"}]}'
+r=$(req $A $CA POST /t/$TA/apps "$QT"); QA=$(echo "$r" | jq -r .id); check "create table app" "$(st)" 200
+req $A $CA POST /t/$TA/apps '{"name":"bad","fields":[{"code":"t","label":"t","type":"table","fields":[{"code":"f","label":"f","type":"file"}]}]}' >/dev/null
+check "table rejects file column" "$(st)" 400
+r=$(req $A $CA POST /t/$TA/apps/$QA/records '{"values":{"title":"見積A","items":[{"item":"ボルト","qty":10,"price":"1,200"},{"item":"ナット","qty":"5","price":300},{}]}}')
+check "table row calc" "$(echo "$r" | jq -c '[.record.values.items[].sub]')" "[12000,1500]"
+check "table empty row dropped + parent sum" "$(echo "$r" | jq -r .record.values.net)" 13500
+check "table total" "$(echo "$r" | jq -r .record.values.total)" 14850
+req $A $CA POST /t/$TA/apps/$QA/records '{"values":{"items":[{"qty":1}]}}' >/dev/null
+check "table row required" "$(st)" 422
+req $A $CA POST /t/$TA/apps/$QA/records '{"values":{"items":[{"item":"x","qty":"abc"}]}}' >/dev/null
+check "table cell validation" "$(st)" 422
+r=$(req $A $CA GET "/t/$TA/apps/$QA/records?q=$(uri 'ボルト')"); check "search inside table" "$(echo "$r" | jq -r .total)" 1
+req $A $CA GET "/t/$TA/apps/$QA/records?filters=$(uri '[{"field":"items","op":"eq","value":"x"}]')" >/dev/null; check "table filter eq refused" "$(st)" 400
+r=$(req $A $CA GET "/t/$TA/apps/$QA/records?filters=$(uri '[{"field":"items","op":"not_empty"}]')"); check "table filter not_empty" "$(echo "$r" | jq -r .total)" 1
+curl -s -b $A "$B/t/$TA/apps/$QA/export.csv" -o "$D/qt.csv"
+r=$(curl -s -b $A -H "X-CSRF-Token: $CA" -H "Content-Type: text/csv" --data-binary @"$D/qt.csv" "$B/t/$TA/apps/$QA/import")
+check "table csv round-trip (update in place)" "$(echo "$r" | jq -c '[.created,.updated]')" "[0,0]"
+printf '件名,明細\n見積B,"[{""item"":""板"",""qty"":2,""price"":500}]"\n' > "$D/qt2.csv"
+r=$(curl -s -b $A -H "X-CSRF-Token: $CA" -H "Content-Type: text/csv" --data-binary @"$D/qt2.csv" "$B/t/$TA/apps/$QA/import")
+check "table csv import" "$(echo "$r" | jq -r .created)" 1
+r=$(req $A $CA GET "/t/$TA/apps/$QA/records?q=$(uri '見積B')"); check "imported table calc" "$(echo "$r" | jq -r '.records[0].values.total')" 1100
+
 # ---------- CSV ----------
 curl -s -b $A "$B/t/$TA/apps/$EA/export.csv" -o "$D/exp.csv"
 check "csv export has BOM" "$(head -c 3 "$D/exp.csv" | od -An -tx1 | tr -d ' \n')" "efbbbf"
@@ -207,7 +233,7 @@ ids=$(req $A $CA GET "/t/$TA/apps/$EA/records" | jq -c '[.records[].id]')
 r=$(req $A $CA POST /t/$TA/apps/$EA/records/bulk-delete '{"ids":'$ids'}')
 check "bulk delete" "$(echo "$r" | jq -r .deleted)" 6
 r=$(req $A $CA POST /t/$TA/tokens '{"name":"ci"}'); TOK=$(echo "$r" | jq -r .token)
-r=$(curl -s -H "Authorization: Bearer $TOK" "$B/t/$TA/apps"); check "api token works" "$(echo "$r" | jq -r '.apps|length')" 2
+r=$(curl -s -H "Authorization: Bearer $TOK" "$B/t/$TA/apps"); check "api token works" "$(echo "$r" | jq -r '.apps|length')" 3
 r=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOK" "$B/t/$TB/apps"); check "token scoped to tenant" "$r" 403
 
 # ---------- 通知設定・パスワード再設定 ----------

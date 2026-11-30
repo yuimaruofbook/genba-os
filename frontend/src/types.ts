@@ -1,7 +1,7 @@
 export type FieldType =
   | 'text' | 'textarea' | 'number' | 'date' | 'datetime'
   | 'radio' | 'checkbox' | 'dropdown' | 'user' | 'file'
-  | 'lookup' | 'calc' | 'section'
+  | 'lookup' | 'calc' | 'section' | 'table'
 
 export interface LookupCfg {
   app_id: number
@@ -23,6 +23,8 @@ export interface Field {
   help?: string
   decimals?: number
   unit?: string
+  /** テーブル（明細）の列 */
+  fields?: Field[]
 }
 
 export interface PermEntry {
