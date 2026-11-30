@@ -1,7 +1,7 @@
 # 現場OS
 
 誰でも無料で業務アプリ（フォーム・ワークフロー・データ管理）を作れる、kintone ライクなマルチテナント型プラットフォーム。
-本リポジトリは要件定義書 v1.0 の **Phase 0 MVP** の実装です。
+要件定義書 v1.0 の Must / Should 項目を実装済み。**10万レコードのアプリで一覧・並び替え・絞り込み・検索が約2〜11ms**（[ベンチマークと競合比較](docs/benchmark.md)）。
 
 - バックエンド: Rust（Axum + Tokio + SQLite / rusqlite）
 - フロントエンド: TypeScript + React + Vite（依存は React のみ）
@@ -13,14 +13,15 @@
 |---|---|
 | 6.1 アプリ・フォーム管理 | ✅ 作成/編集/削除/複製、ドラッグ＆ドロップのフォームデザイナー、13種のフィールド（文字列1行/複数行・数値・日付・日時・ラジオ・チェック・ドロップダウン・ユーザー選択・添付・ルックアップ・計算・グループ見出し）、必須・重複禁止・初期値・半幅、公開/非公開、テンプレート6種 |
 | 6.2 レコード管理 | ✅ CRUD・複製、一覧（テーブル）、フィルタ・ソート・ページネーション、詳細画面、一括編集・一括削除、CSV入出力（UTF-8 BOM / Shift_JIS 読込対応・全件成功or全件ロールバック）、アプリ内キーワード検索 |
-| 6.3 ビュー | ✅ 列・絞り込み・並び順を保存、リスト/カード表示、共有ビュー/個人ビュー |
+| 6.3 ビュー | ✅ 列・絞り込み・並び順を保存、**リスト / カード / カンバン（ドラッグで値変更・タッチ対応）/ カレンダー**、共有ビュー/個人ビュー |
 | 6.4 ワークフロー | ✅ ステータス・作業者（作成者/ユーザー/グループ/フィールド）、直列＋条件分岐アクション、実行権限チェック、コメント（メンション）、変更履歴 |
 | 6.5 権限・組織 | ✅ テナント完全分離、ユーザー・グループ、ロール（オーナー/管理者/メンバー）、アプリ単位の閲覧/追加/編集/削除/管理権限、レコード閲覧範囲（全件/作成者/同グループ）、招待リンク |
-| 6.6 通知 | ✅ アプリ内通知（作業者割当・完了・メンション・コメント） / ⏳ メール通知は Phase 1 |
+| 6.6 通知 | ✅ アプリ内通知、**メール通知**（Resend 互換 API、トランザクショナル・アウトボックスで再送）、ユーザーごとの通知設定 |
 | 6.7 ダッシュボード | ✅ ホームの集計カード、アプリごとの件数・合計の棒グラフ集計（日/月/年） |
-| 6.8 API | ✅ REST API、APIトークン（Bearer、テナント限定） / ⏳ Webhook・OAuth は Phase 1〜2 |
+| 6.8 API | ✅ REST API（呼び出し回数の上限なし）、APIトークン（Bearer、テナント限定）、**Webhook**（HMAC-SHA256 署名・SSRF 対策・自動再送・送信履歴・テスト送信） / ⏳ OAuth は Phase 2 |
 | 6.9 その他 | ✅ モバイル対応レイアウト、ダークモード（OS設定に追従）、日本語UI |
-| 7.4 セキュリティ | Argon2id パスワードハッシュ、HttpOnly+SameSite Cookie、CSRFトークン、全SQLパラメータ化、CSP等のセキュリティヘッダー、ログイン試行制限、監査ログ、楽観ロック |
+| 7.1 性能 | 読み取り接続プール、アプリ別の自動式インデックス、FTS5 trigram 全文検索、複数値索引表、応答圧縮。要件（一覧2秒・保存1秒）に対し実測 10ms / 3ms |
+| 7.4 セキュリティ | Argon2id、HttpOnly+SameSite Cookie、CSRFトークン、全SQLパラメータ化、CSP等のヘッダー、ログイン試行制限、監査ログ、楽観ロック、**添付・ルックアップもレコード単位の閲覧範囲で判定**、パスワード再設定（1時間・1回限り・全セッション失効） |
 
 ## 動かし方（ローカル）
 
@@ -58,6 +59,14 @@ http://localhost:5173 を開きます（`/api` は 8080 にプロキシされま
 | `GENBA_SECURE_COOKIE` | `false` | HTTPS 配信時は `true`（Cookie に Secure 属性） |
 | `GENBA_ALLOW_SIGNUP` | `true` | `false` で招待制に |
 | `GENBA_MAX_UPLOAD_MB` | `10` | 添付ファイルの上限 |
+| `GENBA_PUBLIC_URL` | `http://127.0.0.1:8080` | メール内リンクに使う公開URL |
+| `GENBA_MAIL` | `off` | `off` / `log`（ログに出力・開発用）/ `api`（Resend 互換 API で送信） |
+| `GENBA_MAIL_API_URL` | `https://api.resend.com/emails` | メール API のエンドポイント |
+| `GENBA_MAIL_API_KEY` | | メール API キー |
+| `GENBA_MAIL_FROM` | `現場OS <noreply@example.com>` | 差出人 |
+| `GENBA_WEBHOOK_ALLOW_PRIVATE` | `false` | 社内ネットワーク宛て・http の Webhook を許可（セルフホスト用） |
+| `GENBA_DB_READERS` | CPU数（2〜8） | 1DBあたりの読み取り接続数 |
+| `GENBA_MAX_OPEN_TENANTS` | `512` | 同時に開くテナントDBの上限（超えたら使われていない順に閉じる） |
 
 本番運用では HTTPS 終端（Cloudflare Tunnel / Caddy 等）の背後に置き、`GENBA_SECURE_COOKIE=true` を設定してください。
 
@@ -76,12 +85,15 @@ backend/src/
   perm.rs        RBAC（アプリ権限・レコード閲覧範囲）
   model.rs       フォーム定義・ワークフロー定義と検証
   calc.rs        計算フィールドの式パーサー
+  search.rs      自動インデックス・全文検索・複数値索引
+  outbox.rs      Webhook・メールの非同期配信（アウトボックス、署名、SSRF対策、再送）
   routes/        account / org / apps / records / views / files / csv_io
 frontend/src/
   pages/         画面（ホーム・ウィザード・フォームデザイナー・一覧・詳細・組織・通知・アカウント）
   components/    フィールド入力/表示、フィルタ、レコードフォーム、共通UI
   templates.ts   アプリテンプレート
-docs/            アーキテクチャと移行計画
+docs/            アーキテクチャと移行計画、ベンチマーク
+tools/           bench.mjs（性能計測）/ smoke.sh（API 結合テスト）/ webhook-receiver.mjs
 ```
 
 ## REST API（抜粋）
@@ -96,7 +108,10 @@ PUT    /api/t/{tid}/apps/{aid}/records/{rid}      {"values": {...}, "revision": 
 POST   /api/t/{tid}/apps/{aid}/records/{rid}/actions   {"action_id": "..."}
 GET    /api/t/{tid}/apps/{aid}/export.csv
 POST   /api/t/{tid}/apps/{aid}/import             (text/csv)
+GET    /api/t/{tid}/apps/{aid}/aggregate?group_by=&sum=&unit=month
 ```
+
+Webhook は `X-Genba-Event` / `X-Genba-Timestamp` / `X-Genba-Signature: sha256=<HMAC-SHA256(secret, timestamp + "." + body)>` を付けて JSON を POST します。
 
 `filters` は `[{"field":"amount","op":"gte","value":10000}]` 形式。演算子: `eq ne contains not_contains gt gte lt lte in not_in empty not_empty`。
 システム項目 `$id $status $assignee $created_by $created_at $updated_by $updated_at`、値 `"$me"` はログインユーザー。
@@ -109,6 +124,18 @@ cd backend; cargo test
 
 ```powershell
 cd frontend; npm run typecheck
+```
+
+API 結合テスト（73項目。Git Bash 等で実行。サーバーは `GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true` で起動しておく）:
+
+```powershell
+bash tools/smoke.sh
+```
+
+性能計測:
+
+```powershell
+node tools/bench.mjs --records 100000
 ```
 
 ## ライセンス
