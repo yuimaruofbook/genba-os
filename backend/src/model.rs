@@ -166,6 +166,8 @@ pub struct AppSettings {
     pub workflow: Workflow,
     #[serde(default)]
     pub title_field: Option<String>,
+    #[serde(default)]
+    pub webhooks: Vec<crate::outbox::Webhook>,
 }
 
 impl Default for AppSettings {
@@ -175,6 +177,7 @@ impl Default for AppSettings {
             record_access: default_access(),
             workflow: Workflow::default(),
             title_field: None,
+            webhooks: vec![],
         }
     }
 }

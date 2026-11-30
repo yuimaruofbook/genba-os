@@ -11,6 +11,7 @@ use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
+use super::records::get_record;
 use crate::{
     auth::TenantCtx,
     error::{bad, forbidden, AppError, AppResult},
@@ -97,17 +98,29 @@ pub async fn download(
     let (tid, actor, f2) = (ctx.tid.clone(), ctx.actor(), fid.clone());
     let (name, mime) = ctx
         .db
-        .call(move |c| {
-            let row: Option<(i64, String, String)> = c
+        .read(move |c| {
+            let row: Option<(i64, String, String, Option<i64>, String)> = c
                 .query_row(
-                    "SELECT app_id, name, mime FROM files WHERE tenant_id = ?1 AND id = ?2",
+                    "SELECT app_id, name, mime, record_id, created_by FROM files WHERE tenant_id = ?1 AND id = ?2",
                     params![tid, f2],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            let (aid, name, mime) = row.ok_or(AppError::NotFound)?;
+            let (aid, name, mime, rid, uploader) = row.ok_or(AppError::NotFound)?;
             let app = load_app(c, &tid, aid)?;
-            if !perm::compute(&actor, &app).view {
+            let perms = perm::compute(&actor, &app);
+            if !perms.view {
+                return Err(AppError::NotFound);
+            }
+            // レコードに添付済みなら、そのレコードの閲覧範囲で判定。未添付ならアップロードした本人（と管理者）のみ
+            let allowed = match rid {
+                Some(rid) => match get_record(c, &tid, aid, rid) {
+                    Ok(rec) => perm::Access::build(c, &tid, &actor, &app, &perms)?.can_see(&rec.created_by, &rec.assignees),
+                    Err(_) => perms.manage,
+                },
+                None => uploader == actor.uid || perms.manage,
+            };
+            if !allowed {
                 return Err(AppError::NotFound);
             }
             Ok((name, mime))

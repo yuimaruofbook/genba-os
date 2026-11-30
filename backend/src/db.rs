@@ -11,7 +11,10 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, RwLock,
+    },
     time::Duration,
 };
 
@@ -22,31 +25,97 @@ use crate::{
     util::is_valid_id,
 };
 
+/// 1つのSQLiteファイルへの接続群。
+/// 書き込みは単一の writer 接続で直列化し、読み取りは WAL を活かして複数の reader 接続で並列に処理する。
 #[derive(Clone)]
 pub struct Db {
-    conn: Arc<Mutex<Connection>>,
+    inner: Arc<DbInner>,
+}
+
+struct DbInner {
+    writer: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
+    next: AtomicUsize,
+    last_used: AtomicU64,
+}
+
+static CLOCK: AtomicU64 = AtomicU64::new(0);
+
+fn configure(conn: &Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; \
+         PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA mmap_size=268435456;",
+    )?;
+    Ok(())
 }
 
 impl Db {
-    fn open(path: &Path, migrations: &[&str]) -> rusqlite::Result<Self> {
+    fn open(path: &Path, migrations: &[&str], readers: usize) -> rusqlite::Result<Self> {
         let mut conn = Connection::open(path)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;",
-        )?;
+        configure(&conn)?;
         migrate(&mut conn, migrations)?;
-        Ok(Db { conn: Arc::new(Mutex::new(conn)) })
+        let mut rs = Vec::with_capacity(readers);
+        for _ in 0..readers {
+            let r = Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            configure(&r)?;
+            r.execute_batch("PRAGMA query_only=1;")?;
+            rs.push(Mutex::new(r));
+        }
+        Ok(Db {
+            inner: Arc::new(DbInner {
+                writer: Mutex::new(conn),
+                readers: rs,
+                next: AtomicUsize::new(0),
+                last_used: AtomicU64::new(CLOCK.fetch_add(1, Ordering::Relaxed)),
+            }),
+        })
     }
 
-    /// ブロッキングなSQLite処理を専用スレッドで実行する
+    fn touch(&self) {
+        self.inner.last_used.store(CLOCK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// 書き込みを含む処理（writer 接続で直列実行）
     pub async fn call<F, T>(&self, f: F) -> AppResult<T>
     where
         F: FnOnce(&mut Connection) -> AppResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        let c = self.conn.clone();
+        self.touch();
+        let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
-            let mut g = c.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = inner.writer.lock().unwrap_or_else(|p| p.into_inner());
+            f(&mut g)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("db task: {e}")))?
+    }
+
+    /// 読み取り専用の処理（reader 接続プールで並列実行）
+    pub async fn read<F, T>(&self, f: F) -> AppResult<T>
+    where
+        F: FnOnce(&mut Connection) -> AppResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        if self.inner.readers.is_empty() {
+            return self.call(f).await;
+        }
+        self.touch();
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let n = inner.readers.len();
+            let start = inner.next.fetch_add(1, Ordering::Relaxed) % n;
+            // 空いている接続を優先し、全て使用中なら順番待ち
+            for i in 0..n {
+                if let Ok(mut g) = inner.readers[(start + i) % n].try_lock() {
+                    return f(&mut g);
+                }
+            }
+            let mut g = inner.readers[start].lock().unwrap_or_else(|p| p.into_inner());
             f(&mut g)
         })
         .await
@@ -69,14 +138,23 @@ pub struct Store {
     root: PathBuf,
     pub control: Db,
     tenants: RwLock<HashMap<String, Db>>,
+    readers: usize,
+    max_open: usize,
 }
 
 impl Store {
-    pub fn open(root: &Path) -> rusqlite::Result<Self> {
+    /// readers: 1DBあたりの読み取り接続数 / max_open: 同時に開いておくテナントDBの上限（LRUで閉じる）
+    pub fn open(root: &Path, readers: usize, max_open: usize) -> rusqlite::Result<Self> {
         std::fs::create_dir_all(root.join("tenants")).ok();
         std::fs::create_dir_all(root.join("files")).ok();
-        let control = Db::open(&root.join("control.sqlite3"), CONTROL_MIGRATIONS)?;
-        Ok(Store { root: root.to_path_buf(), control, tenants: RwLock::new(HashMap::new()) })
+        let control = Db::open(&root.join("control.sqlite3"), CONTROL_MIGRATIONS, readers.max(2) * 2)?;
+        Ok(Store {
+            root: root.to_path_buf(),
+            control,
+            tenants: RwLock::new(HashMap::new()),
+            readers,
+            max_open: max_open.max(1),
+        })
     }
 
     pub fn tenant(&self, tid: &str) -> AppResult<Db> {
@@ -91,7 +169,25 @@ impl Store {
             return Ok(db.clone());
         }
         let path = self.root.join("tenants").join(format!("{tid}.sqlite3"));
-        let db = Db::open(&path, TENANT_MIGRATIONS)?;
+        let db = Db::open(&path, TENANT_MIGRATIONS, self.readers)?;
+        {
+            let c = db.inner.writer.lock().unwrap_or_else(|p| p.into_inner());
+            crate::search::ensure_all(&c, tid)?;
+        }
+        // 開いているテナントDBが上限を超えたら、最も長く使われていないものを閉じる
+        // （他のリクエストが保持中の Db は Arc により使用終了まで生き続ける）
+        while w.len() >= self.max_open {
+            let oldest = w
+                .iter()
+                .min_by_key(|(_, d)| d.inner.last_used.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => {
+                    w.remove(&k);
+                }
+                None => break,
+            }
+        }
         w.insert(tid.to_string(), db.clone());
         Ok(db)
     }
@@ -149,6 +245,16 @@ CREATE TABLE api_tokens (
     name TEXT NOT NULL,
     created_at TEXT NOT NULL,
     last_used_at TEXT
+);
+"#,
+// v2: パスワード再設定
+r#"
+CREATE TABLE password_resets (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0
 );
 "#];
 
@@ -266,6 +372,76 @@ CREATE TABLE audit_logs (
     created_at TEXT NOT NULL
 );
 CREATE INDEX idx_audit_tenant ON audit_logs(tenant_id, id);
+"#,
+// v2: 全文検索（FTS5 trigram）。search_text 列の内容を移し、列は空にする
+r#"
+CREATE VIRTUAL TABLE records_fts USING fts5(body, tokenize = 'trigram');
+INSERT INTO records_fts (rowid, body) SELECT id, search_text FROM records;
+UPDATE records SET search_text = '';
+"#,
+// v3: 複数値（チェックボックス・ユーザー選択・作業者）の索引表。概念モデルの RecordValue に相当
+r#"
+CREATE TABLE record_multi (
+    tenant_id TEXT NOT NULL,
+    app_id INTEGER NOT NULL,
+    record_id INTEGER NOT NULL,
+    code TEXT NOT NULL,
+    value TEXT NOT NULL
+);
+CREATE INDEX idx_multi_lookup ON record_multi(tenant_id, app_id, code, value, record_id);
+CREATE INDEX idx_multi_record ON record_multi(record_id);
+INSERT INTO record_multi (tenant_id, app_id, record_id, code, value)
+    SELECT r.tenant_id, r.app_id, r.id, j.key, je.value
+    FROM records r, json_each(r.data) j, json_each(j.value) je
+    WHERE j.type = 'array' AND je.type = 'text';
+INSERT INTO record_multi (tenant_id, app_id, record_id, code, value)
+    SELECT r.tenant_id, r.app_id, r.id, '$assignee', j.value FROM records r, json_each(r.assignees) j;
+"#,
+// v4: 添付ファイルと所属レコードの紐付け（レコード単位の権限でダウンロードを判定する）
+r#"
+ALTER TABLE files ADD COLUMN record_id INTEGER;
+UPDATE files SET record_id = (
+    SELECT r.id FROM records r, json_each(r.data) j, json_each(j.value) f
+    WHERE r.app_id = files.app_id AND j.type = 'array' AND f.type = 'object' AND json_extract(f.value, '$.id') = files.id
+    LIMIT 1
+);
+CREATE INDEX idx_files_record ON files(record_id);
+"#,
+// v5: Webhook・メール配信のアウトボックス、配信ログ、通知設定
+r#"
+CREATE TABLE outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at TEXT NOT NULL,
+    last_error TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_outbox_next ON outbox(next_at);
+CREATE TABLE webhook_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id TEXT NOT NULL,
+    app_id INTEGER NOT NULL,
+    webhook_id TEXT NOT NULL,
+    event TEXT NOT NULL,
+    url TEXT NOT NULL,
+    status INTEGER,
+    error TEXT,
+    attempts INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_wh_deliveries ON webhook_deliveries(tenant_id, app_id, id);
+CREATE TABLE notification_prefs (
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    email_assigned INTEGER NOT NULL DEFAULT 1,
+    email_mention INTEGER NOT NULL DEFAULT 1,
+    email_comment INTEGER NOT NULL DEFAULT 0,
+    email_status INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (tenant_id, user_id)
+);
 "#];
 
 /// 監査ログを書き込む（テナントDB）
@@ -305,6 +481,7 @@ pub fn notify(
             "INSERT INTO notifications (tenant_id, user_id, kind, title, body, link, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![tid, u, kind, title, body, link.to_string(), now],
         )?;
+        crate::outbox::mail_notification(conn, tid, u, kind, title, body, &link)?;
     }
     Ok(())
 }

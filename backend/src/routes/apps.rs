@@ -11,7 +11,8 @@ use crate::{
     db::audit,
     error::{bad, forbidden, AppError, AppResult},
     model::{list_apps, load_app, validate_fields, validate_settings, AppSettings, Field},
-    perm,
+    outbox::{deliver_webhook, validate_webhooks},
+    perm, search,
     util::now,
     AppState,
 };
@@ -20,7 +21,7 @@ pub async fn list(ctx: TenantCtx) -> AppResult<Json<Value>> {
     let (tid, actor) = (ctx.tid.clone(), ctx.actor());
     let apps = ctx
         .db
-        .call(move |c| {
+        .read(move |c| {
             let apps = list_apps(c, &tid)?;
             let mut out = Vec::new();
             for a in apps {
@@ -44,13 +45,17 @@ pub async fn get_one(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>) -> App
     let (tid, actor) = (ctx.tid.clone(), ctx.actor());
     let v = ctx
         .db
-        .call(move |c| {
+        .read(move |c| {
             let app = load_app(c, &tid, aid)?;
             let p = perm::compute(&actor, &app);
             if !p.view {
                 return Err(AppError::NotFound);
             }
             let mut v = app.to_json();
+            if !p.manage {
+                // Webhook の URL・署名シークレットは管理者以外に見せない
+                v["settings"]["webhooks"] = json!([]);
+            }
             v["perms"] = serde_json::to_value(p)?;
             Ok(v)
         })
@@ -115,8 +120,9 @@ fn check_lookups(c: &rusqlite::Connection, tid: &str, fields: &[Field], self_id:
     Ok(())
 }
 
-pub async fn create(ctx: TenantCtx, Json(r): Json<AppReq>) -> AppResult<Json<Value>> {
-    let settings = r.settings.clone().unwrap_or_default();
+pub async fn create(State(st): State<AppState>, ctx: TenantCtx, Json(r): Json<AppReq>) -> AppResult<Json<Value>> {
+    let mut settings = r.settings.clone().unwrap_or_default();
+    validate_webhooks(&mut settings.webhooks, st.config.webhook_allow_private).map_err(bad)?;
     check_req(&r, &settings)?;
     let (tid, uid) = (ctx.tid.clone(), ctx.user.id.clone());
     let id = ctx
@@ -133,6 +139,7 @@ pub async fn create(ctx: TenantCtx, Json(r): Json<AppReq>) -> AppResult<Json<Val
                 params![tid, r.name.trim(), r.description, r.icon, serde_json::to_string(&r.fields)?, serde_json::to_string(&settings)?, r.published as i64, uid, ts],
             )?;
             let id = c.last_insert_rowid();
+            search::ensure_indexes(c, &load_app(c, &tid, id)?)?;
             audit(c, &tid, &uid, "app.create", &id.to_string(), json!({"name": r.name}))?;
             Ok(id)
         })
@@ -140,8 +147,14 @@ pub async fn create(ctx: TenantCtx, Json(r): Json<AppReq>) -> AppResult<Json<Val
     Ok(Json(json!({"id": id})))
 }
 
-pub async fn update(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>, Json(r): Json<AppReq>) -> AppResult<Json<Value>> {
+pub async fn update(
+    State(st): State<AppState>,
+    ctx: TenantCtx,
+    Path((_, aid)): Path<(String, i64)>,
+    Json(r): Json<AppReq>,
+) -> AppResult<Json<Value>> {
     let (tid, actor) = (ctx.tid.clone(), ctx.actor());
+    let allow_private = st.config.webhook_allow_private;
     let v = ctx
         .db
         .call(move |c| {
@@ -154,7 +167,16 @@ pub async fn update(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>, Json(r)
                     return Err(AppError::Conflict("他のユーザーがアプリ設定を更新しました。再読み込みしてください".into()));
                 }
             }
-            let settings = r.settings.clone().unwrap_or(app.settings.clone());
+            let mut settings = r.settings.clone().unwrap_or(app.settings.clone());
+            // 既存 Webhook のシークレットは画面から送られてこなくても維持する
+            for h in settings.webhooks.iter_mut() {
+                if h.secret.is_empty() {
+                    if let Some(old) = app.settings.webhooks.iter().find(|o| o.id == h.id) {
+                        h.secret = old.secret.clone();
+                    }
+                }
+            }
+            validate_webhooks(&mut settings.webhooks, allow_private).map_err(bad)?;
             check_req(&r, &settings)?;
             check_lookups(c, &tid, &r.fields, Some(aid))?;
             c.execute(
@@ -163,6 +185,7 @@ pub async fn update(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>, Json(r)
             )?;
             audit(c, &tid, &actor.uid, "app.update", &aid.to_string(), json!({"name": r.name, "fields": r.fields.len()}))?;
             let app = load_app(c, &tid, aid)?;
+            search::ensure_indexes(c, &app)?;
             let mut v = app.to_json();
             v["perms"] = serde_json::to_value(perm::compute(&actor, &app))?;
             Ok(v)
@@ -184,6 +207,8 @@ pub async fn delete(State(st): State<AppState>, ctx: TenantCtx, Path((_, aid)): 
             let mut s = tx.prepare("SELECT id FROM files WHERE tenant_id = ?1 AND app_id = ?2")?;
             let ids = s.query_map(params![tid, aid], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
             drop(s);
+            search::fts_delete_app(&tx, &tid, aid)?;
+            search::drop_app_indexes(&tx, aid)?;
             for t in ["records", "record_history", "comments", "views", "files"] {
                 tx.execute(&format!("DELETE FROM {t} WHERE tenant_id = ?1 AND app_id = ?2"), params![tid, aid])?;
             }
@@ -211,9 +236,11 @@ pub async fn duplicate(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>) -> A
             }
             let ts = now();
             let name: String = format!("{}（コピー）", app.name).chars().take(100).collect();
+            let mut settings = app.settings.clone();
+            settings.webhooks.clear(); // 外部送信先は複製しない
             c.execute(
                 "INSERT INTO apps (tenant_id, name, description, icon, fields, settings, published, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
-                params![tid, name, app.description, app.icon, serde_json::to_string(&app.fields)?, serde_json::to_string(&app.settings)?, app.published as i64, actor.uid, ts],
+                params![tid, name, app.description, app.icon, serde_json::to_string(&app.fields)?, serde_json::to_string(&settings)?, app.published as i64, actor.uid, ts],
             )?;
             let id = c.last_insert_rowid();
             // 共有ビューも複製
@@ -221,9 +248,62 @@ pub async fn duplicate(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>) -> A
                 "INSERT INTO views (tenant_id, app_id, name, kind, config, shared, owner_id, created_at, updated_at) SELECT tenant_id, ?1, name, kind, config, shared, owner_id, ?2, ?2 FROM views WHERE tenant_id = ?3 AND app_id = ?4 AND shared = 1",
                 params![id, ts, tid, aid],
             )?;
+            search::ensure_indexes(c, &load_app(c, &tid, id)?)?;
             audit(c, &tid, &actor.uid, "app.duplicate", &id.to_string(), json!({"from": aid}))?;
             Ok(id)
         })
         .await?;
     Ok(Json(json!({"id": id})))
+}
+
+pub async fn webhook_deliveries(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>) -> AppResult<Json<Value>> {
+    let (tid, actor) = (ctx.tid.clone(), ctx.actor());
+    let rows = ctx
+        .db
+        .read(move |c| {
+            let app = load_app(c, &tid, aid)?;
+            if !perm::compute(&actor, &app).manage {
+                return Err(forbidden());
+            }
+            let mut s = c.prepare(
+                "SELECT id, webhook_id, event, url, status, error, attempts, created_at FROM webhook_deliveries WHERE tenant_id = ?1 AND app_id = ?2 ORDER BY id DESC LIMIT 100",
+            )?;
+            let rows = s
+                .query_map(params![tid, aid], |r| {
+                    Ok(json!({"id": r.get::<_, i64>(0)?, "webhook_id": r.get::<_, String>(1)?, "event": r.get::<_, String>(2)?,
+                        "url": r.get::<_, String>(3)?, "status": r.get::<_, Option<i64>>(4)?, "error": r.get::<_, Option<String>>(5)?,
+                        "attempts": r.get::<_, i64>(6)?, "created_at": r.get::<_, String>(7)?}))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let pending: i64 = c.query_row("SELECT COUNT(*) FROM outbox WHERE kind = 'webhook' AND json_extract(payload, '$.app_id') = ?1", [aid], |r| r.get(0))?;
+            Ok(json!({"deliveries": rows, "pending": pending}))
+        })
+        .await?;
+    Ok(Json(rows))
+}
+
+/// Webhook の疎通テスト（ping イベントをその場で送信し、結果を返す）
+pub async fn webhook_test(
+    State(st): State<AppState>,
+    ctx: TenantCtx,
+    Path((_, aid, wid)): Path<(String, i64, String)>,
+) -> AppResult<Json<Value>> {
+    let (tid, actor) = (ctx.tid.clone(), ctx.actor());
+    let (app_name, hook) = ctx
+        .db
+        .read(move |c| {
+            let app = load_app(c, &tid, aid)?;
+            if !perm::compute(&actor, &app).manage {
+                return Err(forbidden());
+            }
+            let h = app.settings.webhooks.iter().find(|h| h.id == wid).cloned().ok_or(AppError::NotFound)?;
+            Ok((app.name, h))
+        })
+        .await?;
+    let payload = json!({"app_id": aid, "webhook_id": hook.id, "url": hook.url, "secret": hook.secret, "event": "ping",
+        "body": {"event": "ping", "tenant_id": ctx.tid, "app": {"id": aid, "name": app_name}, "timestamp": now()}});
+    Ok(Json(match deliver_webhook(&st, &payload).await {
+        Ok(s) => json!({"ok": true, "status": s}),
+        Err(e) => json!({"ok": false, "error": e}),
+    }))
 }

@@ -81,7 +81,7 @@ fn create_session(c: &Connection, uid: &str) -> AppResult<String> {
 pub async fn me_json(st: &AppState, uid: String) -> AppResult<Value> {
     st.store
         .control
-        .call(move |c| {
+        .read(move |c| {
             let (id, email, name, created_at): (String, String, String, String) = c
                 .query_row("SELECT id, email, name, created_at FROM users WHERE id = ?1", [&uid], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -316,7 +316,7 @@ pub async fn invite_info(State(st): State<AppState>, Path(token): Path<String>) 
     let v = st
         .store
         .control
-        .call(move |c| {
+        .read(move |c| {
             Ok(c.query_row(
                 "SELECT t.name, i.role FROM invites i JOIN tenants t ON t.id = i.tenant_id WHERE i.token = ?1 AND i.expires_at > ?2 AND i.uses < i.max_uses",
                 params![token, now()],
@@ -341,4 +341,95 @@ pub async fn accept_invite(State(st): State<AppState>, user: CurrentUser, Path(t
         })
         .await?;
     Ok(Json(json!({"tenant_id": tid})))
+}
+
+/// 画面が必要とする公開設定
+pub async fn public_config(State(st): State<AppState>) -> Json<Value> {
+    Json(json!({"allow_signup": st.config.allow_signup, "mail_enabled": st.config.mail_mode != "off"}))
+}
+
+#[derive(Deserialize)]
+pub struct ForgotReq {
+    email: String,
+}
+
+/// パスワード再設定メールを送る。ユーザーの存在有無は応答から分からないようにする
+pub async fn forgot_password(State(st): State<AppState>, Json(r): Json<ForgotReq>) -> AppResult<Json<Value>> {
+    if st.config.mail_mode == "off" {
+        return Err(bad("メール送信が設定されていないため、パスワードを再設定できません。管理者に連絡してください"));
+    }
+    let email = r.email.trim().to_lowercase();
+    {
+        let key = format!("forgot:{email}");
+        let mut m = st.login_attempts.lock().unwrap_or_else(|p| p.into_inner());
+        m.retain(|_, (_, t)| t.elapsed() < LOGIN_WINDOW);
+        let e = m.entry(key).or_insert((0, Instant::now()));
+        e.0 += 1;
+        if e.0 > 5 {
+            return Err(AppError::TooManyRequests);
+        }
+    }
+    let token = random_token();
+    let hash = sha256_hex(&token);
+    let e2 = email.clone();
+    let found: Option<String> = st
+        .store
+        .control
+        .call(move |c| {
+            let uid: Option<String> = c.query_row("SELECT id FROM users WHERE email = ?1", [&e2], |r| r.get(0)).optional()?;
+            if let Some(u) = &uid {
+                c.execute("DELETE FROM password_resets WHERE user_id = ?1 OR expires_at < ?2", params![u, now()])?;
+                let exp = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                c.execute(
+                    "INSERT INTO password_resets (token_hash, user_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![hash, u, now(), exp],
+                )?;
+            }
+            Ok(uid)
+        })
+        .await?;
+    if found.is_some() {
+        let link = format!("{}/#/reset/{token}", st.config.public_url);
+        let body = format!("現場OS のパスワード再設定のリクエストを受け付けました。\n1時間以内に次のリンクから新しいパスワードを設定してください。\n\n{link}\n\nお心当たりがない場合は、このメールを破棄してください。");
+        let st2 = st.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::outbox::send_mail(&st2, &email, "【現場OS】パスワード再設定", &body).await {
+                tracing::warn!("password reset mail failed: {e}");
+            }
+        });
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct ResetReq {
+    token: String,
+    password: String,
+}
+
+pub async fn reset_password(State(st): State<AppState>, Json(r): Json<ResetReq>) -> AppResult<Json<Value>> {
+    validate_password(&r.password)?;
+    let hash = sha256_hex(&r.token);
+    let pw = hash_password(r.password).await?;
+    st.store
+        .control
+        .call(move |c| {
+            let tx = c.transaction()?;
+            let uid: Option<String> = tx
+                .query_row(
+                    "SELECT user_id FROM password_resets WHERE token_hash = ?1 AND used = 0 AND expires_at > ?2",
+                    params![hash, now()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let uid = uid.ok_or_else(|| bad("リンクが無効か、有効期限が切れています。もう一度やり直してください"))?;
+            tx.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", params![pw, uid])?;
+            tx.execute("UPDATE password_resets SET used = 1 WHERE token_hash = ?1", [&hash])?;
+            // 既存セッションはすべて無効化
+            tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&uid])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({"ok": true})))
 }

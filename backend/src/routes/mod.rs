@@ -20,6 +20,9 @@ pub fn router() -> Router<AppState> {
         .route("/auth/signup", post(account::signup))
         .route("/auth/login", post(account::login))
         .route("/auth/logout", post(account::logout))
+        .route("/auth/forgot", post(account::forgot_password))
+        .route("/auth/reset", post(account::reset_password))
+        .route("/config", get(account::public_config))
         .route("/me", get(account::me).patch(account::update_me))
         .route("/tenants", post(account::create_tenant))
         .route("/invites/{token}", get(account::invite_info))
@@ -38,10 +41,13 @@ pub fn router() -> Router<AppState> {
         .route("/t/{tid}/notifications", get(org::list_notifications))
         .route("/t/{tid}/notifications/read", post(org::read_notifications))
         .route("/t/{tid}/stats", get(org::stats))
+        .route("/t/{tid}/notification-settings", get(org::get_notification_prefs).put(org::put_notification_prefs))
         // アプリ
         .route("/t/{tid}/apps", get(apps::list).post(apps::create))
         .route("/t/{tid}/apps/{aid}", get(apps::get_one).put(apps::update).delete(apps::delete))
         .route("/t/{tid}/apps/{aid}/duplicate", post(apps::duplicate))
+        .route("/t/{tid}/apps/{aid}/webhook-deliveries", get(apps::webhook_deliveries))
+        .route("/t/{tid}/apps/{aid}/webhooks/{wid}/test", post(apps::webhook_test))
         // ビュー
         .route("/t/{tid}/apps/{aid}/views", get(views::list).post(views::create))
         .route("/t/{tid}/apps/{aid}/views/{vid}", put(views::update).delete(views::delete))

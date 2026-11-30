@@ -32,7 +32,7 @@ pub async fn members_of(st: &AppState, tid: &str) -> AppResult<Vec<Member>> {
     let tid = tid.to_string();
     st.store
         .control
-        .call(move |c| {
+        .read(move |c| {
             let mut s = c.prepare(
                 "SELECT u.id, u.name, u.email, m.role FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.tenant_id = ?1 ORDER BY u.name",
             )?;
@@ -53,7 +53,7 @@ pub async fn tenant_info(State(st): State<AppState>, ctx: TenantCtx) -> AppResul
     let name: String = st
         .store
         .control
-        .call(move |c| Ok(c.query_row("SELECT name FROM tenants WHERE id = ?1", [&tid], |r| r.get(0))?))
+        .read(move |c| Ok(c.query_row("SELECT name FROM tenants WHERE id = ?1", [&tid], |r| r.get(0))?))
         .await?;
     Ok(Json(json!({"id": ctx.tid, "name": name, "role": ctx.role, "groups": ctx.groups})))
 }
@@ -171,7 +171,7 @@ pub async fn list_groups(ctx: TenantCtx) -> AppResult<Json<Value>> {
     let tid = ctx.tid.clone();
     let groups = ctx
         .db
-        .call(move |c| {
+        .read(move |c| {
             let mut members: HashMap<String, Vec<String>> = HashMap::new();
             let mut s = c.prepare("SELECT group_id, user_id FROM group_members WHERE tenant_id = ?1")?;
             for r in s.query_map([&tid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
@@ -282,7 +282,7 @@ pub async fn list_invites(State(st): State<AppState>, ctx: TenantCtx) -> AppResu
     let rows = st
         .store
         .control
-        .call(move |c| {
+        .read(move |c| {
             let mut s = c.prepare(
                 "SELECT token, role, created_at, expires_at, max_uses, uses FROM invites WHERE tenant_id = ?1 AND expires_at > ?2 ORDER BY created_at DESC",
             )?;
@@ -358,7 +358,7 @@ pub async fn list_tokens(State(st): State<AppState>, ctx: TenantCtx) -> AppResul
     let rows = st
         .store
         .control
-        .call(move |c| {
+        .read(move |c| {
             let mut s = c.prepare(
                 "SELECT id, name, created_at, last_used_at FROM api_tokens WHERE tenant_id = ?1 AND user_id = ?2 ORDER BY created_at DESC",
             )?;
@@ -424,7 +424,7 @@ pub async fn audit_logs(ctx: TenantCtx, Query(q): Query<PageQ>) -> AppResult<Jso
     let tid = ctx.tid.clone();
     let rows = ctx
         .db
-        .call(move |c| {
+        .read(move |c| {
             let mut s = c.prepare(
                 "SELECT id, user_id, action, target, detail, created_at FROM audit_logs WHERE tenant_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT 100",
             )?;
@@ -448,7 +448,7 @@ pub async fn list_notifications(ctx: TenantCtx, Query(q): Query<PageQ>) -> AppRe
     let (tid, uid) = (ctx.tid.clone(), ctx.user.id.clone());
     let v = ctx
         .db
-        .call(move |c| {
+        .read(move |c| {
             let unread_only = q.unread.unwrap_or(false);
             let mut s = c.prepare(
                 "SELECT id, kind, title, body, link, is_read, created_at FROM notifications WHERE tenant_id = ?1 AND user_id = ?2 AND id < ?3 AND (?4 = 0 OR is_read = 0) ORDER BY id DESC LIMIT 50",
@@ -505,7 +505,7 @@ pub async fn stats(ctx: TenantCtx) -> AppResult<Json<Value>> {
     let (tid, actor) = (ctx.tid.clone(), ctx.actor());
     let v = ctx
         .db
-        .call(move |c| {
+        .read(move |c| {
             let apps = list_apps(c, &tid)?;
             let mut out = Vec::new();
             let mut assigned_total = 0i64;
@@ -543,4 +543,48 @@ pub async fn stats(ctx: TenantCtx) -> AppResult<Json<Value>> {
         })
         .await?;
     Ok(Json(v))
+}
+
+// ---------- 通知設定 ----------
+
+#[derive(Deserialize, Serialize)]
+pub struct NotifPrefs {
+    email_assigned: bool,
+    email_mention: bool,
+    email_comment: bool,
+    email_status: bool,
+}
+
+pub async fn get_notification_prefs(State(st): State<AppState>, ctx: TenantCtx) -> AppResult<Json<Value>> {
+    let (tid, uid) = (ctx.tid.clone(), ctx.user.id.clone());
+    let p = ctx
+        .db
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT email_assigned, email_mention, email_comment, email_status FROM notification_prefs WHERE tenant_id = ?1 AND user_id = ?2",
+                [&tid, &uid],
+                |r| Ok(NotifPrefs { email_assigned: r.get::<_, i64>(0)? != 0, email_mention: r.get::<_, i64>(1)? != 0, email_comment: r.get::<_, i64>(2)? != 0, email_status: r.get::<_, i64>(3)? != 0 }),
+            )
+            .optional()?
+            .unwrap_or(NotifPrefs { email_assigned: true, email_mention: true, email_comment: false, email_status: true }))
+        })
+        .await?;
+    let mut v = serde_json::to_value(p)?;
+    v["mail_enabled"] = json!(st.config.mail_mode != "off");
+    Ok(Json(v))
+}
+
+pub async fn put_notification_prefs(ctx: TenantCtx, Json(p): Json<NotifPrefs>) -> AppResult<Json<Value>> {
+    let (tid, uid) = (ctx.tid.clone(), ctx.user.id.clone());
+    ctx.db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO notification_prefs (tenant_id, user_id, email_assigned, email_mention, email_comment, email_status) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (tenant_id, user_id) DO UPDATE SET email_assigned = excluded.email_assigned, email_mention = excluded.email_mention, email_comment = excluded.email_comment, email_status = excluded.email_status",
+                params![tid, uid, p.email_assigned as i64, p.email_mention as i64, p.email_comment as i64, p.email_status as i64],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({"ok": true})))
 }

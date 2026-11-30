@@ -75,7 +75,7 @@ pub async fn list(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>) -> AppRes
     let (tid, actor) = (ctx.tid.clone(), ctx.actor());
     let v = ctx
         .db
-        .call(move |c| {
+        .read(move |c| {
             let app = load_app(c, &tid, aid)?;
             if !perm::compute(&actor, &app).view {
                 return Err(AppError::NotFound);

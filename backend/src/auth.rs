@@ -129,7 +129,7 @@ impl FromRequestParts<AppState> for CurrentUser {
         let found = st
             .store
             .control
-            .call(move |c| {
+            .read(move |c| {
                 Ok(c.query_row(
                     "SELECT u.id, u.email, u.name, s.csrf, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?1",
                     [&h2],
@@ -168,6 +168,16 @@ pub struct TenantCtx {
     pub role: String,
     pub db: Db,
     pub groups: Vec<String>,
+    /// 状態を変更するリクエストなら、処理後にアウトボックスのワーカーを起こす
+    kick: Option<crate::outbox::Kicker>,
+}
+
+impl Drop for TenantCtx {
+    fn drop(&mut self) {
+        if let Some(k) = &self.kick {
+            k.kick(&self.tid);
+        }
+    }
 }
 
 impl TenantCtx {
@@ -203,7 +213,7 @@ impl FromRequestParts<AppState> for TenantCtx {
         let role = st
             .store
             .control
-            .call(move |c| {
+            .read(move |c| {
                 Ok(c.query_row(
                     "SELECT role FROM memberships WHERE tenant_id = ?1 AND user_id = ?2",
                     [&t2, &uid],
@@ -216,12 +226,13 @@ impl FromRequestParts<AppState> for TenantCtx {
         let db = st.store.tenant(&tid)?;
         let (uid, t2) = (user.id.clone(), tid.clone());
         let groups = db
-            .call(move |c| {
+            .read(move |c| {
                 let mut s = c.prepare("SELECT group_id FROM group_members WHERE tenant_id = ?1 AND user_id = ?2")?;
                 let rows = s.query_map([&t2, &uid], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
                 Ok(rows)
             })
             .await?;
-        Ok(TenantCtx { user, tid, role, db, groups })
+        let kick = (!matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)).then(|| st.kicker.clone());
+        Ok(TenantCtx { user, tid, role, db, groups, kick })
     }
 }

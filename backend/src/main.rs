@@ -3,8 +3,10 @@ mod calc;
 mod db;
 mod error;
 mod model;
+mod outbox;
 mod perm;
 mod routes;
+mod search;
 mod util;
 
 use std::{
@@ -34,6 +36,17 @@ pub struct Config {
     pub static_dir: PathBuf,
     pub allow_signup: bool,
     pub max_upload_bytes: usize,
+    pub db_readers: usize,
+    pub max_open_tenants: usize,
+    /// メール・リンクに使う公開URL（例: https://genba.example.com）
+    pub public_url: String,
+    /// off | log | api
+    pub mail_mode: String,
+    pub mail_api_url: String,
+    pub mail_api_key: String,
+    pub mail_from: String,
+    /// 自己ホスト時に社内ネットワーク宛ての Webhook を許可する
+    pub webhook_allow_private: bool,
 }
 
 impl Config {
@@ -51,6 +64,16 @@ impl Config {
             max_upload_bytes: env("GENBA_MAX_UPLOAD_MB").and_then(|v| v.parse::<usize>().ok()).unwrap_or(10)
                 * 1024
                 * 1024,
+            db_readers: env("GENBA_DB_READERS").and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8)
+            }),
+            max_open_tenants: env("GENBA_MAX_OPEN_TENANTS").and_then(|v| v.parse().ok()).unwrap_or(512),
+            public_url: env("GENBA_PUBLIC_URL").unwrap_or_else(|| "http://127.0.0.1:8080".into()).trim_end_matches('/').to_string(),
+            mail_mode: env("GENBA_MAIL").unwrap_or_else(|| "off".into()),
+            mail_api_url: env("GENBA_MAIL_API_URL").unwrap_or_else(|| "https://api.resend.com/emails".into()),
+            mail_api_key: env("GENBA_MAIL_API_KEY").unwrap_or_default(),
+            mail_from: env("GENBA_MAIL_FROM").unwrap_or_else(|| "現場OS <noreply@example.com>".into()),
+            webhook_allow_private: truthy(env("GENBA_WEBHOOK_ALLOW_PRIVATE"), false),
         }
     }
 }
@@ -60,6 +83,7 @@ pub struct Inner {
     pub config: Config,
     /// ログイン試行回数（メール単位の簡易レート制限）
     pub login_attempts: Mutex<HashMap<String, (u32, Instant)>>,
+    pub kicker: outbox::Kicker,
 }
 
 #[derive(Clone)]
@@ -79,8 +103,11 @@ async fn main() {
         .init();
 
     let config = Config::from_env();
-    let store = db::Store::open(&config.data_dir).expect("データディレクトリを開けませんでした");
-    let state = AppState(Arc::new(Inner { store, config: config.clone(), login_attempts: Mutex::new(HashMap::new()) }));
+    let store = db::Store::open(&config.data_dir, config.db_readers, config.max_open_tenants).expect("データディレクトリを開けませんでした");
+    outbox::MAIL_ENABLED.store(config.mail_mode != "off", std::sync::atomic::Ordering::Relaxed);
+    let (kicker, rx) = outbox::channel();
+    let state = AppState(Arc::new(Inner { store, config: config.clone(), login_attempts: Mutex::new(HashMap::new()), kicker }));
+    outbox::spawn_worker(state.clone(), rx);
 
     let index = config.static_dir.join("index.html");
     let app = Router::new()

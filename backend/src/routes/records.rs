@@ -21,6 +21,7 @@ use crate::{
         Field,
     },
     perm::{self, Access, Actor, AppPerms},
+    outbox, search,
     util::{is_valid_code, like_pattern, now},
     AppState,
 };
@@ -197,10 +198,36 @@ fn in_list(kind: Kind, v: &Value, me: &str, ps: &mut Vec<Sql>) -> AppResult<Opti
     Ok(Some(q.join(",")))
 }
 
-pub fn cond_sql(app: &AppRow, c: &Condition, me: &str, ps: &mut Vec<Sql>) -> AppResult<String> {
+pub fn cond_sql(app: &AppRow, tid: &str, c: &Condition, me: &str, ps: &mut Vec<Sql>) -> AppResult<String> {
     let (e, kind) = target(app, &c.field)?;
     let op = c.op.as_str();
     let bad_op = || bad(format!("条件の演算子「{op}」はこのフィールドに使えません"));
+    // チェックボックス・ユーザー選択・作業者は record_multi（値ごとの索引表）で引く
+    let multi = c.field == "$assignee" || app.field(&c.field).map(|f| f.ftype == "checkbox" || f.ftype == "user").unwrap_or(false);
+    if kind == Kind::Arr && multi && matches!(op, "eq" | "ne" | "contains" | "not_contains" | "in" | "not_in") {
+        let code = &c.field; // is_valid_code 済み または "$assignee"
+        ps.push(Sql::Text(tid.into()));
+        let cmp = match op {
+            "eq" | "ne" => {
+                ps.push(sqlv(kind, &c.value, me)?);
+                "value = ?".to_string()
+            }
+            "contains" | "not_contains" => {
+                ps.push(Sql::Text(like_pattern(&value_text(&c.value))));
+                "value LIKE ? ESCAPE '\\'".to_string()
+            }
+            _ => match in_list(kind, &c.value, me, ps)? {
+                Some(q) => format!("value IN ({q})"),
+                None => "0".into(),
+            },
+        };
+        let neg = matches!(op, "ne" | "not_contains" | "not_in");
+        return Ok(format!(
+            "records.id {}IN (SELECT record_id FROM record_multi WHERE tenant_id = ? AND app_id = {} AND code = '{code}' AND {cmp})",
+            if neg { "NOT " } else { "" },
+            app.id
+        ));
+    }
     Ok(match kind {
         Kind::Arr => match op {
             "empty" => format!("NOT EXISTS (SELECT 1 FROM json_each({e}))"),
@@ -287,8 +314,9 @@ pub fn build_query(
     perms: &AppPerms,
     p: &ListParams,
 ) -> AppResult<Built> {
-    let mut params: Vec<Sql> = vec![Sql::Text(tid.into()), Sql::Integer(app.id)];
-    let mut wh = vec!["records.tenant_id = ?".to_string(), "records.app_id = ?".to_string()];
+    let mut params: Vec<Sql> = vec![Sql::Text(tid.into())];
+    // app_id はリテラルで埋め込む（i64）。アプリ単位の部分インデックスをプランナーに使わせるため
+    let mut wh = vec!["records.tenant_id = ?".to_string(), format!("records.app_id = {}", app.id)];
     let access = Access::build(c, tid, actor, app, perms)?;
     wh.push(access.sql(&mut params));
 
@@ -309,12 +337,19 @@ pub fn build_query(
         return Err(bad("条件が多すぎます"));
     }
     for cnd in conds.iter().filter(|c| !c.field.is_empty()) {
-        wh.push(cond_sql(app, cnd, &actor.uid, &mut params)?);
+        wh.push(cond_sql(app, tid, cnd, &actor.uid, &mut params)?);
     }
     if let Some(q) = &p.q {
         for term in q.split_whitespace().take(10) {
-            wh.push("records.search_text LIKE ? ESCAPE '\\'".into());
-            params.push(Sql::Text(like_pattern(&term.to_lowercase())));
+            let t = term.to_lowercase();
+            // FTS5 trigram は ESCAPE 付きの LIKE を索引化できないため、特殊文字を含む語だけ ESCAPE を使う
+            if t.contains(['%', '_', '\\']) {
+                wh.push("records.id IN (SELECT rowid FROM records_fts WHERE body LIKE ? ESCAPE '\\')".into());
+                params.push(Sql::Text(like_pattern(&t)));
+            } else {
+                wh.push("records.id IN (SELECT rowid FROM records_fts WHERE body LIKE ?)".into());
+                params.push(Sql::Text(format!("%{t}%")));
+            }
         }
     }
     if let Some(s) = p.sort.as_deref().filter(|s| !s.is_empty()) {
@@ -563,19 +598,27 @@ pub fn prepare_values(
         };
         let (expr, val) = if kf.is_number() {
             match key.parse::<f64>() {
-                Ok(n) => (format!("CAST(json_extract(data, '$.{}') AS REAL)", kf.code), Sql::Real(n)),
+                Ok(n) => (format!("CAST(json_extract(records.data, '$.{}') AS REAL)", kf.code), Sql::Real(n)),
                 Err(_) => {
                     errs.push(FieldError::new(&f.code, "参照先のキーは数値です"));
                     continue;
                 }
             }
         } else {
-            (format!("CAST(json_extract(data, '$.{}') AS TEXT)", kf.code), Sql::Text(key.clone()))
+            (format!("json_extract(records.data, '$.{}')", kf.code), Sql::Text(key.clone()))
         };
+        // 参照先アプリのレコード閲覧範囲も適用する（見えないレコードの値はコピーさせない）
+        let src_perms = perm::compute(&sc.actor, &src);
+        let src_access = Access::build(c, &sc.tid, &sc.actor, &src, &src_perms)?;
+        let mut lp: Vec<Sql> = vec![Sql::Text(sc.tid.clone()), val];
+        let acc = src_access.sql(&mut lp);
         let src_data: Option<String> = c
             .query_row(
-                &format!("SELECT data FROM records WHERE tenant_id = ?1 AND app_id = ?2 AND {expr} = ?3 ORDER BY id LIMIT 1"),
-                params![sc.tid, src.id, val],
+                &format!(
+                    "SELECT records.data FROM records WHERE records.tenant_id = ? AND records.app_id = {} AND {expr} = ? AND {acc} ORDER BY records.id LIMIT 1",
+                    src.id
+                ),
+                params_from_iter(lp.iter()),
                 |r| r.get(0),
             )
             .optional()?;
@@ -708,7 +751,7 @@ pub fn insert_record(c: &Connection, sc: &SaveCtx, app: &AppRow, values: Map<Str
             sc.tid,
             app.id,
             serde_json::to_string(&values)?,
-            search_text(app, &values),
+            "",
             status,
             serde_json::to_string(&assignees)?,
             sc.actor.uid,
@@ -716,6 +759,9 @@ pub fn insert_record(c: &Connection, sc: &SaveCtx, app: &AppRow, values: Map<Str
         ],
     )?;
     let id = c.last_insert_rowid();
+    search::fts_upsert(c, id, &search_text(app, &values))?;
+    search::multi_sync(c, &sc.tid, app, id, &values, &assignees)?;
+    link_files(c, &sc.tid, app, id, &values)?;
     add_history(c, &sc.tid, app.id, id, &sc.actor.uid, "create", json!({}))?;
     if !assignees.is_empty() {
         notify(
@@ -729,7 +775,7 @@ pub fn insert_record(c: &Connection, sc: &SaveCtx, app: &AppRow, values: Map<Str
             record_link(app, id),
         )?;
     }
-    Ok(RecordRow {
+    let rec = RecordRow {
         id,
         app_id: app.id,
         data: values,
@@ -740,7 +786,9 @@ pub fn insert_record(c: &Connection, sc: &SaveCtx, app: &AppRow, values: Map<Str
         created_at: ts.clone(),
         updated_at: ts,
         revision: 1,
-    })
+    };
+    outbox::webhook_event(c, &sc.tid, app, "record.created", &rec.to_json())?;
+    Ok(rec)
 }
 
 /// 変更があれば更新して履歴を残す。変更がなければ None
@@ -764,16 +812,39 @@ pub fn update_record(
     }
     let ts = now();
     c.execute(
-        "UPDATE records SET data = ?1, search_text = ?2, updated_by = ?3, updated_at = ?4, revision = revision + 1 WHERE tenant_id = ?5 AND app_id = ?6 AND id = ?7",
-        params![serde_json::to_string(&values)?, search_text(app, &values), sc.actor.uid, ts, sc.tid, app.id, old.id],
+        "UPDATE records SET data = ?1, updated_by = ?2, updated_at = ?3, revision = revision + 1 WHERE tenant_id = ?4 AND app_id = ?5 AND id = ?6",
+        params![serde_json::to_string(&values)?, sc.actor.uid, ts, sc.tid, app.id, old.id],
     )?;
+    search::fts_upsert(c, old.id, &search_text(app, &values))?;
+    search::multi_sync(c, &sc.tid, app, old.id, &values, &old.assignees)?;
+    link_files(c, &sc.tid, app, old.id, &values)?;
     add_history(c, &sc.tid, app.id, old.id, &sc.actor.uid, "update", json!({"changes": changes}))?;
     let mut r = old.clone();
     r.data = values;
     r.updated_by = sc.actor.uid.clone();
     r.updated_at = ts;
     r.revision += 1;
+    outbox::webhook_event(c, &sc.tid, app, "record.updated", &json!({"record": r.to_json(), "changes": changes}))?;
     Ok(Some(r))
+}
+
+/// 添付ファイルを所属レコードに紐付ける（ダウンロード時のレコード単位の権限確認に使う）
+fn link_files(c: &Connection, tid: &str, app: &AppRow, rid: i64, values: &Map<String, Value>) -> AppResult<()> {
+    let ids: Vec<String> = app
+        .fields
+        .iter()
+        .filter(|f| f.ftype == "file")
+        .filter_map(|f| values.get(&f.code).and_then(|v| v.as_array()))
+        .flatten()
+        .filter_map(|o| o.get("id").and_then(|i| i.as_str()).map(String::from))
+        .collect();
+    if !ids.is_empty() {
+        c.execute(
+            "UPDATE files SET record_id = ?1 WHERE tenant_id = ?2 AND app_id = ?3 AND id IN (SELECT value FROM json_each(?4))",
+            params![rid, tid, app.id, serde_json::to_string(&ids)?],
+        )?;
+    }
+    Ok(())
 }
 
 fn file_ids_of(app: &AppRow, rec: &RecordRow) -> Vec<String> {
@@ -788,10 +859,13 @@ fn file_ids_of(app: &AppRow, rec: &RecordRow) -> Vec<String> {
 
 fn delete_record_tx(c: &Connection, tid: &str, app: &AppRow, rec: &RecordRow) -> AppResult<Vec<String>> {
     let fids = file_ids_of(app, rec);
+    outbox::webhook_event(c, tid, app, "record.deleted", &rec.to_json())?;
     for t in ["comments", "record_history"] {
         c.execute(&format!("DELETE FROM {t} WHERE tenant_id = ?1 AND app_id = ?2 AND record_id = ?3"), params![tid, app.id, rec.id])?;
     }
     c.execute("DELETE FROM records WHERE tenant_id = ?1 AND app_id = ?2 AND id = ?3", params![tid, app.id, rec.id])?;
+    search::fts_delete(c, rec.id)?;
+    c.execute("DELETE FROM record_multi WHERE record_id = ?1", [rec.id])?;
     for f in &fids {
         c.execute("DELETE FROM files WHERE tenant_id = ?1 AND id = ?2", params![tid, f])?;
     }
@@ -854,7 +928,7 @@ pub async fn list(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>, Query(p):
     let (tid, actor) = (ctx.tid.clone(), ctx.actor());
     let v = ctx
         .db
-        .call(move |c| {
+        .read(move |c| {
             let app = load_app(c, &tid, aid)?;
             let perms = perm::compute(&actor, &app);
             if !perms.view {
@@ -929,7 +1003,7 @@ pub async fn get_one(ctx: TenantCtx, Path((_, aid, rid)): Path<(String, i64, i64
     let (tid, actor) = (ctx.tid.clone(), ctx.actor());
     let v = ctx
         .db
-        .call(move |c| {
+        .read(move |c| {
             let (app, perms, rec) = visible_record(c, &tid, &actor, aid, rid)?;
             Ok(detail_json(&app, &perms, &rec, &actor))
         })
@@ -1124,6 +1198,13 @@ pub async fn run_action(
                 "UPDATE records SET status = ?1, assignees = ?2, updated_by = ?3, updated_at = ?4, revision = revision + 1 WHERE tenant_id = ?5 AND app_id = ?6 AND id = ?7",
                 params![to.name, serde_json::to_string(&assignees)?, actor.uid, ts, tid, aid, rid],
             )?;
+            search::multi_sync(&tx, &tid, &app, rid, &rec.data, &assignees)?;
+            {
+                let mut r2 = rec.clone();
+                r2.status = Some(to.name.clone());
+                r2.assignees = assignees.clone();
+                outbox::webhook_event(&tx, &tid, &app, "record.status", &json!({"record": r2.to_json(), "action": act.name, "from": act.from, "to": act.to}))?;
+            }
             add_history(&tx, &tid, aid, rid, &actor.uid, "status", json!({"action": act.name, "from": act.from, "to": act.to}))?;
             notify(
                 &tx,
@@ -1162,7 +1243,7 @@ pub async fn list_comments(ctx: TenantCtx, Path((_, aid, rid)): Path<(String, i6
     let (tid, actor) = (ctx.tid.clone(), ctx.actor());
     let v = ctx
         .db
-        .call(move |c| {
+        .read(move |c| {
             visible_record(c, &tid, &actor, aid, rid)?;
             let mut s = c.prepare(
                 "SELECT id, user_id, body, mentions, created_at FROM comments WHERE tenant_id = ?1 AND app_id = ?2 AND record_id = ?3 ORDER BY id DESC LIMIT 200",
@@ -1227,7 +1308,7 @@ pub async fn history(ctx: TenantCtx, Path((_, aid, rid)): Path<(String, i64, i64
     let (tid, actor) = (ctx.tid.clone(), ctx.actor());
     let v = ctx
         .db
-        .call(move |c| {
+        .read(move |c| {
             visible_record(c, &tid, &actor, aid, rid)?;
             let mut s = c.prepare(
                 "SELECT id, user_id, action, detail, created_at FROM record_history WHERE tenant_id = ?1 AND app_id = ?2 AND record_id = ?3 ORDER BY id DESC LIMIT 200",
@@ -1267,7 +1348,7 @@ pub async fn aggregate(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>, Quer
     let (tid, actor) = (ctx.tid.clone(), ctx.actor());
     let v = ctx
         .db
-        .call(move |c| {
+        .read(move |c| {
             let app = load_app(c, &tid, aid)?;
             let perms = perm::compute(&actor, &app);
             if !perms.view {
