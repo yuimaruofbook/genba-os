@@ -131,6 +131,10 @@ pub struct Built {
     pub where_sql: String,
     pub params: Vec<Sql>,
     pub order_sql: String,
+    /// 索引表だけで件数を数えられる場合の SQL とパラメータ
+    pub fast_count: Option<(String, Vec<Sql>)>,
+    /// 索引表から表示対象の ID を直接取れる場合の SQL（末尾に LIMIT ? OFFSET ?）
+    pub fast_ids: Option<(String, Vec<Sql>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -369,7 +373,30 @@ pub fn build_query(
         }
         None => "records.id DESC".into(),
     };
-    Ok(Built { where_sql: wh.join(" AND "), params, order_sql })
+    // 件数の高速化: 条件が「複数値フィールド（チェックボックス・ユーザー・作業者）= 値」の1つだけで、
+    // 閲覧範囲の制限も検索語もなければ、索引表 record_multi だけで数えられる（本体の行を1件ずつ確かめない）
+    let active: Vec<&Condition> = conds.iter().filter(|c| !c.field.is_empty()).collect();
+    let default_order = order_sql == "records.id DESC";
+    let fast_count = match (&access, active.as_slice(), &p.q) {
+        (Access::All, [c], None) if c.op == "eq" && is_multi_field(app, &c.field) => Some((
+            format!(
+                "SELECT COUNT(DISTINCT record_id) FROM record_multi WHERE tenant_id = ? AND app_id = {} AND code = '{}' AND value = ?",
+                app.id, c.field
+            ),
+            vec![Sql::Text(tid.into()), sqlv(Kind::Arr, &c.value, &actor.uid)?],
+        )),
+        _ => None,
+    };
+    // 既定の並び（新しい順）なら、表示する ID も索引表から降順に取れる（LIMIT/OFFSET は呼び出し側で付ける）
+    let fast_ids = fast_count.as_ref().filter(|_| default_order).map(|(sql, ps)| {
+        (sql.replace("COUNT(DISTINCT record_id)", "DISTINCT record_id") + " ORDER BY record_id DESC LIMIT ? OFFSET ?", ps.clone())
+    });
+    Ok(Built { where_sql: wh.join(" AND "), params, order_sql, fast_count, fast_ids })
+}
+
+/// record_multi に展開されるフィールドか（コードは is_valid_code 済み、または "$assignee"）
+fn is_multi_field(app: &AppRow, code: &str) -> bool {
+    code == "$assignee" || app.field(code).map(|f| f.ftype == "checkbox" || f.ftype == "user").unwrap_or(false)
 }
 
 // ============================================================
@@ -1021,19 +1048,43 @@ pub async fn list(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>, Query(p):
             let b = build_query(c, &tid, &app, &actor, &perms, &p)?;
             let limit = p.limit.unwrap_or(50).clamp(1, 500);
             let offset = p.offset.unwrap_or(0).max(0);
-            let total: i64 = c.query_row(
-                &format!("SELECT COUNT(*) FROM records WHERE {}", b.where_sql),
-                params_from_iter(b.params.iter()),
-                |r| r.get(0),
-            )?;
-            let mut ps = b.params.clone();
-            ps.push(Sql::Integer(limit));
-            ps.push(Sql::Integer(offset));
-            let mut st = c.prepare(&format!(
-                "SELECT {REC_COLS} FROM records WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
-                b.where_sql, b.order_sql
-            ))?;
-            let rows = st.query_map(params_from_iter(ps.iter()), map_rec)?.collect::<Result<Vec<_>, _>>()?;
+            let total: i64 = match &b.fast_count {
+                Some((sql, ps)) => c.query_row(sql, params_from_iter(ps.iter()), |r| r.get(0))?,
+                None => c.query_row(
+                    &format!("SELECT COUNT(*) FROM records WHERE {}", b.where_sql),
+                    params_from_iter(b.params.iter()),
+                    |r| r.get(0),
+                )?,
+            };
+            let rows = match &b.fast_ids {
+                Some((sql, ps)) => {
+                    // 索引表から ID を降順に取り、本体は主キーで引く
+                    let mut ps = ps.clone();
+                    ps.push(Sql::Integer(limit));
+                    ps.push(Sql::Integer(offset));
+                    let ids: Vec<i64> = c
+                        .prepare(sql)?
+                        .query_map(params_from_iter(ps.iter()), |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut st = c.prepare(&format!(
+                        "SELECT {REC_COLS} FROM records WHERE records.tenant_id = ?1 AND records.app_id = {} AND records.id IN (SELECT value FROM json_each(?2)) ORDER BY records.id DESC",
+                        app.id
+                    ))?;
+                    let rows = st.query_map(params![tid, serde_json::to_string(&ids)?], map_rec)?.collect::<Result<Vec<_>, _>>()?;
+                    rows
+                }
+                None => {
+                    let mut ps = b.params.clone();
+                    ps.push(Sql::Integer(limit));
+                    ps.push(Sql::Integer(offset));
+                    let mut st = c.prepare(&format!(
+                        "SELECT {REC_COLS} FROM records WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
+                        b.where_sql, b.order_sql
+                    ))?;
+                    let rows = st.query_map(params_from_iter(ps.iter()), map_rec)?.collect::<Result<Vec<_>, _>>()?;
+                    rows
+                }
+            };
             Ok(json!({
                 "records": rows.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
                 "total": total, "limit": limit, "offset": offset, "perms": perms,

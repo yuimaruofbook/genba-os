@@ -205,6 +205,11 @@ r=$(req $A $CA POST /t/$TA/apps/$EA/records/bulk-update '{"ids":'$ids',"values":
 check "bulk update" "$(echo "$r" | jq -r .updated)" 5
 r=$(req $A $CA GET "/t/$TA/apps/$EA/records?filters=$(uri '[{"field":"tags","op":"eq","value":"出張"}]')")
 check "multi index follows bulk update" "$(echo "$r" | jq -r '.total')" 5
+fast=$(echo "$r" | jq -c '[.records[].id]')
+r=$(req $A $CA GET "/t/$TA/apps/$EA/records?sort=%24id&order=desc&filters=$(uri '[{"field":"tags","op":"eq","value":"出張"}]')")
+check "fast multi path returns same rows as normal path" "$fast" "$(echo "$r" | jq -c '[.records[].id]')"
+r=$(req $A $CA GET "/t/$TA/apps/$EA/records?limit=2&offset=2&filters=$(uri '[{"field":"tags","op":"eq","value":"出張"}]')")
+check "fast multi path paging" "$(echo "$r" | jq -c '[.records[].id]')" "$(echo "$fast" | jq -c '.[2:4]')"
 
 # ---------- Webhook ----------
 HOOK_PORT=$((20000 + RUN % 20000)); HOOK_LOG="$D/hook.jsonl"

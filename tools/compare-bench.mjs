@@ -206,6 +206,68 @@ async function nocoSetup(base) {
   }
 }
 
+// ------------------------------------------------------------ Directus
+async function directusSetup(base) {
+  const email = args.directusEmail ?? 'bench-admin@example.com' // Directus は .test ドメインを不正なメールとして拒否する
+  const password = args.directusPassword ?? 'Bench-local-only-2026!'
+  const token = (await http(base, 'POST', '/auth/login', { email, password })).json.data.access_token
+  const h = { authorization: `Bearer ${token}` }
+  const api = (m, p, b) => http(base, m, p, b, h).then((x) => x.json)
+  const col = `bench_${Date.now().toString(36)}`
+  await api('POST', '/collections', {
+    collection: col,
+    schema: {},
+    meta: {},
+    fields: [
+      { field: 'id', type: 'integer', meta: { hidden: true }, schema: { is_primary_key: true, has_auto_increment: true } },
+      { field: 'title', type: 'string' },
+      { field: 'amount', type: 'integer' },
+      { field: 'qty', type: 'integer' },
+      { field: 'cat', type: 'string', meta: { interface: 'select-dropdown', options: { choices: CATS.map((c) => ({ text: c, value: c })) } } },
+      { field: 'day', type: 'date' },
+      { field: 'tags', type: 'csv', meta: { interface: 'select-multiple-checkbox' } },
+      { field: 'memo', type: 'text' },
+    ],
+  })
+  const I = `/items/${col}`
+  const CH = Number(args.directusChunk ?? 500)
+  const t0 = performance.now()
+  for (let done = 0; done < N; done += CH) {
+    const rows = []
+    for (let i = done; i < Math.min(N, done + CH); i++) {
+      const x = row(i)
+      rows.push({ ...x, tags: [x.tags] })
+    }
+    await api('POST', I, rows)
+    if (done % 10000 === 0) process.stdout.write(`\r  Directus seeding ${done}/${N}`)
+  }
+  process.stdout.write('\n')
+  const seed = (performance.now() - t0) / 1000
+  const first = (await api('GET', `${I}?limit=1&sort=id&fields=id`)).data[0].id
+  const enc = encodeURIComponent
+  // 他システムと同じく、一覧では件数（filter_count）も返させる
+  const L = `${I}?limit=100&meta=filter_count`
+  return {
+    seed,
+    ops: {
+      list100: () => api('GET', L),
+      offset: () => api('GET', `${L}&offset=${N / 2}`),
+      sortNumber: () => api('GET', `${L}&sort=-amount`),
+      sortDate: () => api('GET', `${L}&sort=day`),
+      filterEq: () => api('GET', `${L}&filter[cat][_eq]=${enc('開発')}`),
+      filterRange: () => api('GET', `${L}&filter[amount][_gte]=50000&filter[amount][_lt]=51000`),
+      filterMulti: () => api('GET', `${L}&filter[tags][_contains]=B`),
+      search: () => api('GET', `${L}&filter[title][_contains]=${enc('No.98765')}`),
+      getOne: (i) => api('GET', `${I}/${first + ((i * 997) % N)}`),
+      create: (i) => api('POST', I, { title: `new ${i}`, amount: 100, qty: 2, cat: '営業', day: '2026-11-30' }),
+      update: (i) => api('PATCH', `${I}/${first}`, { amount: 1000 + i }),
+      mixed: (k) =>
+        k % 5 === 0 ? api('POST', I, { title: `c${k}`, amount: k, qty: 1, cat: 'その他' }) : api('GET', `${L}&offset=${(k * 131) % N}`),
+    },
+    check: async () => (await api('GET', `${I}?limit=1&meta=filter_count&filter[cat][_eq]=${enc('開発')}`)).meta.filter_count,
+  }
+}
+
 // ------------------------------------------------------------ 実行
 const LABELS = {
   list100: '一覧100件',
@@ -239,14 +301,18 @@ async function run(name, setup, base) {
 const res = {}
 if (args.genba) res.genba = await run('現場OS', genbaSetup, args.genba)
 if (args.nocodb) res.nocodb = await run('NocoDB', nocoSetup, args.nocodb)
+if (args.directus) res.directus = await run('Directus', directusSetup, args.directus)
 
-if (res.genba && res.nocodb) {
-  console.log('\n=== 比較（p50, 倍率 = NocoDB ÷ 現場OS） ===')
-  console.log(`| 操作 | 現場OS | NocoDB | 倍率 |\n|---|---:|---:|---:|`)
-  const line = (label, a, b, unit = 'ms') => console.log(`| ${label} | ${a.toFixed(1)} ${unit} | ${b.toFixed(1)} ${unit} | ${(b / a).toFixed(1)}x |`)
-  line('データ投入（10万件）', res.genba.seed, res.nocodb.seed, '秒')
-  for (const k of Object.keys(LABELS)) line(LABELS[k], res.genba.ops[k].p50, res.nocodb.ops[k].p50)
-  console.log(`| 同時${CONC}並列スループット | ${Math.round(res.genba.conc.rps)} req/s | ${Math.round(res.nocodb.conc.rps)} req/s | ${(res.genba.conc.rps / res.nocodb.conc.rps).toFixed(1)}x（現場OS÷NocoDB） |`)
-  console.log(`\n件数の一致確認（区分=開発）: 現場OS ${res.genba.devCount} / NocoDB ${res.nocodb.devCount}`)
+const others = [['nocodb', 'NocoDB'], ['directus', 'Directus']].filter(([k]) => res[k])
+if (res.genba && others.length) {
+  console.log('\n=== 比較（p50。括弧内は 現場OS が何倍速いか） ===')
+  console.log(`| 操作 | 現場OS | ${others.map(([, n]) => n).join(' | ')} |\n|---|---:|${others.map(() => '---:').join('|')}|`)
+  const fmt = (v, unit) => `${v.toFixed(1)} ${unit}`
+  const line = (label, g, pick, unit = 'ms') =>
+    console.log(`| ${label} | ${fmt(g, unit)} | ${others.map(([k]) => `${fmt(pick(res[k]), unit)}（${(pick(res[k]) / g).toFixed(1)}x）`).join(' | ')} |`)
+  line('データ投入（10万件）', res.genba.seed, (r) => r.seed, '秒')
+  for (const k of Object.keys(LABELS)) line(LABELS[k], res.genba.ops[k].p50, (r) => r.ops[k].p50)
+  console.log(`| 同時${CONC}並列スループット | ${Math.round(res.genba.conc.rps)} req/s | ${others.map(([k]) => `${Math.round(res[k].conc.rps)} req/s（${(res.genba.conc.rps / res[k].conc.rps).toFixed(1)}x）`).join(' | ')} |`)
+  console.log(`\n件数の一致確認（区分=開発）: 現場OS ${res.genba.devCount} / ${others.map(([k, n]) => `${n} ${res[k].devCount}`).join(' / ')}`)
 }
 if (args.json) (await import('node:fs')).writeFileSync(args.json, JSON.stringify(res, null, 2))

@@ -2,7 +2,7 @@
 
 誰でも無料で業務アプリ（フォーム・ワークフロー・データ管理）を作れる、kintone ライクなマルチテナント型プラットフォーム。
 要件定義書 v1.0 の Must / Should 項目を実装済み。**10万レコードのアプリで一覧・並び替え・絞り込み・検索が約2〜11ms**。
-同じPC・同じ10万件で競合 NocoDB 0.301.3 と実測比較し、**全13項目で上回りました**（操作ごとに1.3〜13.9倍速く、同時アクセスの処理量は6.6倍。[ベンチマークと競合比較](docs/benchmark.md)）。
+同じPC・同じ10万件で競合 **NocoDB 0.301.3 と Directus 12.7.0** を実測比較し、**両製品に対して全13項目で上回りました**（操作ごとに1.4〜16.5倍速く、同時アクセスの処理量は4.9〜6.6倍。[ベンチマークと競合比較](docs/benchmark.md)）。
 
 - バックエンド: Rust（Axum + Tokio + SQLite / rusqlite）
 - フロントエンド: TypeScript + React + Vite（依存は React のみ）
@@ -144,7 +144,7 @@ cd backend; cargo test
 cd frontend; npm run typecheck
 ```
 
-API 結合テスト（86項目。Git Bash 等で実行。サーバーは `GENBA_AUTH=password GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true` で起動しておく）:
+API 結合テスト（88項目。Git Bash 等で実行。サーバーは `GENBA_AUTH=password GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true` で起動しておく）:
 
 ```powershell
 bash tools/smoke.sh
