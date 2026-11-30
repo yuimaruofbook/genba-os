@@ -74,17 +74,46 @@ kintone・Airtable・Notion は SaaS のみで同じマシンに置けない（�
 ### 条件（公平性のために揃えたこと）
 
 - 同じマシン（Windows 11 / 12論理コア）で、1製品ずつ順番に計測。ベンチマーククライアントも同じ（[tools/compare-bench.mjs](../tools/compare-bench.mjs)）
-- データストアは3製品とも SQLite。すべて 127.0.0.1 で待ち受け、外部通信なし（NocoDB はテレメトリ・エラー送信、Directus はテレメトリを無効化）
+- データストアは上表の3製品とも SQLite（NocoBase は下記のとおり PostgreSQL）。すべて 127.0.0.1 で待ち受け、外部通信なし（NocoDB はテレメトリ・エラー送信、Directus はテレメトリを無効化）
 - 列構成は同じ（文字列・数値×2・単一選択・日付・複数選択・長文）、投入データは同じ関数で生成
 - 一覧系の操作は、3製品とも該当件数（総数）を同時に返させている（現場OSは常に返す。NocoDB は `pageInfo.totalRows`、Directus は `meta=filter_count`）
 - 各操作はウォームアップ1回の後20回計測し p50 を比較。応答の JSON 受信・デコードまで含む
 - 一括投入の単位は各製品で動く値（現場OS: CSV 5000行、NocoDB: 100件（1000件だと SQLite の式サイズ上限エラー）、Directus: 500件）
 - レート制限: NocoDB は Redis 構成時のみ有効で今回は無効、Directus は `RATE_LIMITER_ENABLED=false`（制限で遅くなったのではない）
 
+### NocoBase 2.2.53（PostgreSQL 17.12）との比較
+
+NocoBase（kintone に最も近い OSS のノーコード業務アプリ基盤）は SQLite に対応していないため、
+公式配布の PostgreSQL 17.12（Windows バイナリ、127.0.0.1 のみで待ち受け）を同じPCに用意し、本番モード（`APP_ENV=production`、テレメトリ無効）で計測した。
+現場OS は従来どおり SQLite。つまり NocoBase には推奨構成の本格的なデータベースサーバーを使わせたうえでの比較になる。
+
+| 操作（10万件, p50） | 現場OS | NocoBase 2.2.53 | 現場OS の速さ |
+|---|---:|---:|---:|
+| データ投入（10万件） | **13.2 秒** | 583.3 秒 | **44.1倍** |
+| 一覧100件 | **10.7 ms** | 18.6 ms | **1.7倍** |
+| 一覧100件（5万件目から） | **14.7 ms** | 21.3 ms | **1.4倍** |
+| 数値で並び替え | **11.0 ms** | 63.7 ms | **5.8倍** |
+| 日付で並び替え | **10.4 ms** | 64.7 ms | **6.2倍** |
+| 選択肢で絞り込み＋件数 | **5.9 ms** | 22.5 ms | **3.8倍** |
+| 数値の範囲で絞り込み | **5.4 ms** | 21.0 ms | **3.9倍** |
+| 複数選択で絞り込み | **8.9 ms** | 30.3 ms | **3.4倍** |
+| 部分一致検索 | **5.0 ms** | 65.8 ms | **13.2倍** |
+| 1件取得 | **0.8 ms** | 5.3 ms | **6.7倍** |
+| 1件作成 | **1.3 ms** | 7.1 ms | **5.5倍** |
+| 1件更新 | **1.4 ms** | 7.8 ms | **5.8倍** |
+| 同時32並列スループット | **363 req/s** | 128 req/s | **2.8倍** |
+
+**NocoBase に対しても全13項目で上回った**。件数（区分=開発）はどちらも 20,000 件で一致。
+NocoBase の一覧は `pageSize=100`（件数 `meta.count` 付き）、一括投入は `create` に500件の配列を渡す方式で行った。
+生データ: [bench-results/compare-nocobase-2026-11-30.json](bench-results/compare-nocobase-2026-11-30.json)
+
+### まとめ
+
+同じPC・同じ10万件で計測した **OSS 競合3製品（NocoDB / Directus / NocoBase）すべてに対し、全13項目で現場OSが上回った**。
+
 ### 計測できなかった競合
 
-- **NocoBase** 2.2.53: SQLite に対応しておらず PostgreSQL / MySQL が必要。このPCにはデータベースサーバーも Docker も無いため未計測
-- **Baserow**: Docker（または PostgreSQL）前提のため未計測
+- **Baserow**: Docker Desktop（管理者権限でのインストール）と PostgreSQL・Redis が前提のため未計測
 - **kintone / Airtable / Notion**: SaaS のみ。下の「公開されている仕様・料金」で比較
 
 ### 再現方法

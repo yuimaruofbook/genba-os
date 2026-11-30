@@ -268,6 +268,72 @@ async function directusSetup(base) {
   }
 }
 
+// ------------------------------------------------------------ NocoBase
+async function nocobaseSetup(base) {
+  const account = args.nocobaseEmail ?? 'admin@nocobase.com'
+  const password = args.nocobasePassword ?? 'admin123'
+  const login = await http(base, 'POST', '/api/auth:signIn', { account, password }, { 'x-authenticator': 'basic' })
+  const h = { authorization: `Bearer ${login.json.data.token}`, 'x-authenticator': 'basic' }
+  const api = (m, p, b) => http(base, m, p, b, h).then((x) => x.json)
+  const name = `bench_${Date.now().toString(36)}`
+  const opts = (xs) => xs.map((v) => ({ value: v, label: v }))
+  await api('POST', '/api/collections:create', {
+    name,
+    title: name,
+    autoGenId: true,
+    createdAt: true,
+    updatedAt: true,
+    fields: [
+      { name: 'title', type: 'string', interface: 'input', uiSchema: { title: 'title', type: 'string', 'x-component': 'Input' } },
+      { name: 'amount', type: 'integer', interface: 'integer', uiSchema: { title: 'amount', type: 'number', 'x-component': 'InputNumber' } },
+      { name: 'qty', type: 'integer', interface: 'integer', uiSchema: { title: 'qty', type: 'number', 'x-component': 'InputNumber' } },
+      { name: 'cat', type: 'string', interface: 'select', uiSchema: { title: 'cat', enum: opts(CATS), type: 'string', 'x-component': 'Select' } },
+      { name: 'day', type: 'dateOnly', interface: 'date', uiSchema: { title: 'day', type: 'string', 'x-component': 'DatePicker' } },
+      { name: 'tags', type: 'array', interface: 'multipleSelect', defaultValue: [], uiSchema: { title: 'tags', enum: opts(['A', 'B', 'C']), type: 'array', 'x-component': 'Select', 'x-component-props': { mode: 'multiple' } } },
+      { name: 'memo', type: 'text', interface: 'textarea', uiSchema: { title: 'memo', type: 'string', 'x-component': 'Input.TextArea' } },
+    ],
+  })
+  const R = `/api/${name}`
+  // NocoBase の create は values に配列を渡すと一括作成になる
+  const CH = Number(args.nocobaseChunk ?? 500)
+  const t0 = performance.now()
+  for (let done = 0; done < N; done += CH) {
+    const rows = []
+    for (let i = done; i < Math.min(N, done + CH); i++) {
+      const x = row(i)
+      rows.push({ ...x, tags: [x.tags] })
+    }
+    await api('POST', `${R}:create`, rows)
+    if (done % 10000 === 0) process.stdout.write(`\r  NocoBase seeding ${done}/${N}`)
+  }
+  process.stdout.write('\n')
+  const seed = (performance.now() - t0) / 1000
+  const enc = (o) => encodeURIComponent(JSON.stringify(o))
+  const L = `${R}:list?pageSize=100`
+  const first = (await api('GET', `${R}:list?pageSize=1&sort=id`)).data[0].id
+  return {
+    seed,
+    ops: {
+      list100: () => api('GET', L),
+      offset: () => api('GET', `${L}&page=${N / 2 / 100 + 1}`),
+      sortNumber: () => api('GET', `${L}&sort=-amount`),
+      sortDate: () => api('GET', `${L}&sort=day`),
+      filterEq: () => api('GET', `${L}&filter=${enc({ cat: { $eq: '開発' } })}`),
+      filterRange: () => api('GET', `${L}&filter=${enc({ $and: [{ amount: { $gte: 50000 } }, { amount: { $lt: 51000 } }] })}`),
+      filterMulti: () => api('GET', `${L}&filter=${enc({ tags: { $anyOf: ['B'] } })}`),
+      search: () => api('GET', `${L}&filter=${enc({ title: { $includes: 'No.98765' } })}`),
+      getOne: (i) => api('GET', `${R}:get?filterByTk=${first + ((i * 997) % N)}`),
+      create: (i) => api('POST', `${R}:create`, { title: `new ${i}`, amount: 100, qty: 2, cat: '営業', day: '2026-11-30' }),
+      update: (i) => api('POST', `${R}:update?filterByTk=${first}`, { amount: 1000 + i }),
+      mixed: (k) =>
+        k % 5 === 0
+          ? api('POST', `${R}:create`, { title: `c${k}`, amount: k, qty: 1, cat: 'その他' })
+          : api('GET', `${L}&page=${Math.floor(((k * 131) % N) / 100) + 1}`),
+    },
+    check: async () => (await api('GET', `${R}:list?pageSize=1&filter=${enc({ cat: { $eq: '開発' } })}`)).meta.count,
+  }
+}
+
 // ------------------------------------------------------------ 実行
 const LABELS = {
   list100: '一覧100件',
@@ -302,8 +368,9 @@ const res = {}
 if (args.genba) res.genba = await run('現場OS', genbaSetup, args.genba)
 if (args.nocodb) res.nocodb = await run('NocoDB', nocoSetup, args.nocodb)
 if (args.directus) res.directus = await run('Directus', directusSetup, args.directus)
+if (args.nocobase) res.nocobase = await run('NocoBase', nocobaseSetup, args.nocobase)
 
-const others = [['nocodb', 'NocoDB'], ['directus', 'Directus']].filter(([k]) => res[k])
+const others = [['nocodb', 'NocoDB'], ['directus', 'Directus'], ['nocobase', 'NocoBase']].filter(([k]) => res[k])
 if (res.genba && others.length) {
   console.log('\n=== 比較（p50。括弧内は 現場OS が何倍速いか） ===')
   console.log(`| 操作 | 現場OS | ${others.map(([, n]) => n).join(' | ')} |\n|---|---:|${others.map(() => '---:').join('|')}|`)
