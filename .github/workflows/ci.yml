@@ -20,6 +20,33 @@ jobs:
       - run: cargo build --locked || cargo build
       - run: cargo test
 
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build server
+        run: cargo build --release
+        working-directory: backend
+      - name: Start server
+        run: |
+          GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true GENBA_DATA_DIR=$RUNNER_TEMP/data \
+            ./backend/target/release/genba-os > $RUNNER_TEMP/server.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8080/api/health && break; sleep 1; done
+      - name: API smoke test
+        run: SERVER_LOG=$RUNNER_TEMP/server.log bash tools/smoke.sh
+      - name: Benchmark (20k records)
+        run: node tools/bench.mjs --records 20000 --iterations 10
+      - name: Server log
+        if: failure()
+        run: tail -100 $RUNNER_TEMP/server.log
+
   frontend:
     runs-on: ubuntu-latest
     defaults:
