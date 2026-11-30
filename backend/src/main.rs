@@ -112,7 +112,23 @@ async fn main() {
     let index = config.static_dir.join("index.html");
     let app = Router::new()
         .nest("/api", routes::router())
-        .fallback_service(ServeDir::new(&config.static_dir).fallback(ServeFile::new(index)))
+        // ハッシュ付きの静的アセットは1年キャッシュ、index.html 等は毎回検証させる
+        .nest_service(
+            "/assets",
+            tower::ServiceBuilder::new()
+                .layer(SetResponseHeaderLayer::overriding(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                ))
+                .service(ServeDir::new(config.static_dir.join("assets"))),
+        )
+        .fallback_service(
+            tower::ServiceBuilder::new()
+                .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")))
+                .service(ServeDir::new(&config.static_dir).fallback(ServeFile::new(index))),
+        )
+        // JSON・HTML・JS を gzip / brotli で圧縮（一覧APIの転送量を大幅に削減）
+        .layer(tower_http::compression::CompressionLayer::new())
         .layer(DefaultBodyLimit::max(config.max_upload_bytes + 64 * 1024))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,

@@ -335,6 +335,28 @@ label.check { flex-direction: row; align-items: center; gap: 8px; font-weight: 4
 .notif-title { display: block; font-weight: 600; }
 .notif-body { display: block; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+/* ===== kanban / calendar ===== */
+.kanban { display: flex; gap: 12px; overflow-x: auto; align-items: flex-start; padding-bottom: 8px; }
+.kanban-col { flex: 0 0 270px; background: var(--surface-2); border-radius: var(--radius); padding: 8px; display: flex; flex-direction: column; gap: 8px; min-height: 120px; border: 2px solid transparent; }
+.kanban-col.over { border-color: var(--primary); }
+.kanban-head { display: flex; justify-content: space-between; align-items: center; padding: 2px 4px; }
+.kanban-card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; cursor: pointer; box-shadow: var(--shadow); }
+.kanban-card.movable { cursor: grab; touch-action: none; user-select: none; }
+.kanban-card.dragging { cursor: grabbing; position: relative; z-index: 50; box-shadow: 0 10px 25px rgba(0,0,0,.2); opacity: .95; }
+.kanban-card:hover { border-color: var(--primary); }
+.kanban-title { font-weight: 600; margin-bottom: 2px; word-break: break-word; }
+.calendar { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; }
+.cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 1px; background: var(--border); border: 1px solid var(--border); margin-top: 8px; }
+.cal-week { background: var(--surface-2); text-align: center; font-size: 12px; font-weight: 600; padding: 4px; }
+.cal-week.sun { color: var(--danger); }
+.cal-week.sat { color: var(--primary); }
+.cal-day { background: var(--surface); min-height: 96px; padding: 4px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cal-day.other { background: var(--surface-2); opacity: 0.6; }
+.cal-day.today .cal-date { background: var(--primary); color: #fff; border-radius: 10px; padding: 0 6px; align-self: flex-start; }
+.cal-date { font-size: 12px; font-weight: 600; }
+.cal-item { font-size: 12px; background: var(--primary-weak); color: var(--text); border-radius: 4px; padding: 1px 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-decoration: none !important; }
+.cal-item:hover { background: var(--primary); color: #fff; }
+
 /* ===== responsive ===== */
 @media (max-width: 1100px) {
   .designer { grid-template-columns: 170px minmax(0, 1fr); }
@@ -357,4 +379,7 @@ label.check { flex-direction: row; align-items: center; gap: 8px; font-weight: 4
   h1 { font-size: 19px; }
   .search { min-width: 120px; flex: 1; }
   .bar-row { grid-template-columns: 90px 1fr auto; }
+  .cal-day { min-height: 64px; }
+  .cal-item { font-size: 10.5px; padding: 0 3px; }
+  .kanban-col { flex-basis: 240px; }
 }

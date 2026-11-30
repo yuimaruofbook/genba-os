@@ -66,6 +66,15 @@ export interface AppSettings {
   record_access: 'all' | 'creator' | 'creator_group'
   workflow: Workflow
   title_field?: string | null
+  webhooks?: Webhook[]
+}
+
+export interface Webhook {
+  id: string
+  url: string
+  events: string[]
+  enabled: boolean
+  secret?: string
 }
 
 export interface Perms {
@@ -141,12 +150,14 @@ export interface ViewConfig {
   filters: Condition[]
   sort?: { field: string; dir: string } | null
   card_fields?: string[]
+  group_field?: string | null
+  date_field?: string | null
 }
 
 export interface ViewDef {
   id: number
   name: string
-  kind: 'list' | 'card'
+  kind: 'list' | 'card' | 'kanban' | 'calendar'
   config: ViewConfig
   shared: boolean
   owner_id: string

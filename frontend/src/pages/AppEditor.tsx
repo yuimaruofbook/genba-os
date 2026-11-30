@@ -6,10 +6,10 @@ import { ErrorBox, Loading, Tabs } from '../components/ui'
 import { FIELD_TYPE_ICONS, FIELD_TYPE_LABELS } from '../format'
 import { navigate } from '../router'
 import { useTenant } from '../session'
-import type { ActionDef, AppDef, AppSettings, AppSummary, Field, FieldType, PermEntry, StatusDef } from '../types'
+import type { ActionDef, AppDef, AppSettings, AppSummary, Field, FieldType, PermEntry, StatusDef, Webhook } from '../types'
 
 type Draft = Pick<AppDef, 'name' | 'description' | 'icon' | 'published' | 'fields' | 'settings'>
-type Tab = 'form' | 'general' | 'access' | 'workflow'
+type Tab = 'form' | 'general' | 'access' | 'workflow' | 'webhook'
 
 const PALETTE: FieldType[] = ['text', 'textarea', 'number', 'calc', 'date', 'datetime', 'radio', 'checkbox', 'dropdown', 'user', 'file', 'lookup', 'section']
 const ICONS = ['📄', '📝', '🏢', '💴', '📊', '📮', '📦', '🛠️', '🚚', '📅', '👥', '✅', '🏗️', '🧾', '🔧', '📈']
@@ -99,7 +99,7 @@ export function AppEditor({ aid }: { aid: number }) {
       </div>
       <ErrorBox error={error} />
       <Tabs<Tab>
-        tabs={[['form', 'フォーム'], ['general', '一般設定'], ['access', 'アクセス権'], ['workflow', 'プロセス管理']]}
+        tabs={[['form', 'フォーム'], ['general', '一般設定'], ['access', 'アクセス権'], ['workflow', 'プロセス管理'], ['webhook', 'Webhook']]}
         value={tab}
         onChange={setTab}
       />
@@ -107,6 +107,7 @@ export function AppEditor({ aid }: { aid: number }) {
       {tab === 'general' && <General app={app} draft={draft} update={update} updateSettings={updateSettings} />}
       {tab === 'access' && <Access settings={draft.settings} update={updateSettings} />}
       {tab === 'workflow' && <WorkflowEditor app={app} fields={draft.fields} settings={draft.settings} update={updateSettings} />}
+      {tab === 'webhook' && <WebhookEditor app={app} settings={draft.settings} update={updateSettings} dirty={dirty} />}
     </div>
   )
 }
@@ -792,6 +793,137 @@ function WorkflowEditor({ app, fields, settings, update }: { app: AppDef; fields
           ＋ アクションを追加
         </button>
       </div>
+    </div>
+  )
+}
+
+// ============================================================
+// Webhook
+// ============================================================
+
+const EVENTS: [string, string][] = [
+  ['record.created', 'レコード追加'],
+  ['record.updated', 'レコード編集'],
+  ['record.deleted', 'レコード削除'],
+  ['record.status', 'ステータス変更'],
+]
+
+interface Delivery {
+  id: number
+  webhook_id: string
+  event: string
+  status: number | null
+  error: string | null
+  attempts: number
+  created_at: string
+}
+
+function WebhookEditor({ app, settings, update, dirty }: { app: AppDef; settings: AppSettings; update: (s: Partial<AppSettings>) => void; dirty: boolean }) {
+  const { tid } = useTenant()
+  const hooks = settings.webhooks ?? []
+  const [log, setLog] = useState<{ deliveries: Delivery[]; pending: number } | null>(null)
+  const [testResult, setTestResult] = useState<Record<string, string>>({})
+  const setHook = (i: number, h: Partial<Webhook>) => update({ webhooks: hooks.map((x, j) => (j === i ? { ...x, ...h } : x)) })
+  const saved = (id: string) => app.settings.webhooks?.some((h) => h.id === id)
+
+  const loadLog = () => get(`/t/${tid}/apps/${app.id}/webhook-deliveries`).then(setLog).catch(() => {})
+  useEffect(() => {
+    loadLog()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tid, app.id])
+
+  const test = async (id: string) => {
+    setTestResult({ ...testResult, [id]: '送信中…' })
+    try {
+      const r = await post(`/t/${tid}/apps/${app.id}/webhooks/${id}/test`)
+      setTestResult({ ...testResult, [id]: r.ok ? `成功（HTTP ${r.status}）` : `失敗: ${r.error}` })
+    } catch (e) {
+      setTestResult({ ...testResult, [id]: errorMessage(e) })
+    }
+  }
+
+  return (
+    <div className="settings-body stack">
+      <p className="muted small">
+        レコードの追加・編集・削除・ステータス変更を、外部サービス（Slack 連携の中継、基幹システム、ノーコード自動化ツールなど）に JSON で通知します。
+        送信は保存処理と同じトランザクションで記録され、失敗時は最大6回まで自動で再送されます。
+        各リクエストには <code>X-Genba-Signature: sha256=HMAC(secret, timestamp + "." + body)</code> が付きます。
+      </p>
+      {hooks.map((h, i) => (
+        <div key={h.id} className="panel stack">
+          <div className="row wrap">
+            <input className="grow" value={h.url} onChange={(e) => setHook(i, { url: e.target.value })} placeholder="https://example.com/webhook" />
+            <label className="check">
+              <input type="checkbox" checked={h.enabled} onChange={(e) => setHook(i, { enabled: e.target.checked })} /> 有効
+            </label>
+            <button className="icon-btn" onClick={() => update({ webhooks: hooks.filter((_, j) => j !== i) })} aria-label="削除">✕</button>
+          </div>
+          <div className="row wrap">
+            {EVENTS.map(([k, l]) => (
+              <label key={k} className="check">
+                <input
+                  type="checkbox"
+                  checked={h.events.includes(k)}
+                  onChange={(e) => setHook(i, { events: e.target.checked ? [...h.events, k] : h.events.filter((x) => x !== k) })}
+                />
+                {l}
+              </label>
+            ))}
+          </div>
+          {h.secret && (
+            <div className="small">
+              署名シークレット: <code className="break">{h.secret}</code>
+            </div>
+          )}
+          <div className="row">
+            <button className="btn small ghost" disabled={!saved(h.id) || dirty} onClick={() => test(h.id)} title={!saved(h.id) || dirty ? '保存してからテストできます' : ''}>
+              テスト送信
+            </button>
+            {testResult[h.id] && <span className="small">{testResult[h.id]}</span>}
+          </div>
+        </div>
+      ))}
+      <div>
+        <button
+          className="btn small ghost"
+          disabled={hooks.length >= 10}
+          onClick={() => update({ webhooks: [...hooks, { id: `w${Date.now().toString(36)}`, url: '', events: ['record.created', 'record.updated'], enabled: true }] })}
+        >
+          ＋ Webhook を追加
+        </button>
+      </div>
+      <hr />
+      <div className="row">
+        <h3 className="grow">送信履歴</h3>
+        {log && log.pending > 0 && <span className="muted small">再送待ち {log.pending}件</span>}
+        <button className="btn small ghost" onClick={loadLog}>更新</button>
+      </div>
+      {!log || log.deliveries.length === 0 ? (
+        <p className="muted small">まだ送信はありません</p>
+      ) : (
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>日時</th>
+                <th>イベント</th>
+                <th>結果</th>
+                <th>試行</th>
+              </tr>
+            </thead>
+            <tbody>
+              {log.deliveries.map((d) => (
+                <tr key={d.id}>
+                  <td className="nowrap">{d.created_at.replace('T', ' ').replace('Z', '')}</td>
+                  <td><code>{d.event}</code></td>
+                  <td className={d.status ? 'ok-text' : 'field-error'}>{d.status ? `HTTP ${d.status}` : d.error}</td>
+                  <td>{d.attempts}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   )
 }

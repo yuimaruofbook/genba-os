@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { del, errorMessage, get, patch, post } from '../api'
+import { del, errorMessage, get, patch, post, put } from '../api'
 import { ErrorBox, Loading } from '../components/ui'
 import { fmtDateTime, fmtRelative } from '../format'
 import { navigate } from '../router'
@@ -118,6 +118,8 @@ export function Account() {
         </div>
       </section>
 
+      <NotificationPrefs />
+
       <section className="panel stack">
         <h2>パスワード変更</h2>
         <label>
@@ -222,3 +224,38 @@ export function NotFound() {
 }
 
 export { Loading }
+
+function NotificationPrefs() {
+  const { tid } = useTenant()
+  const [p, setP] = useState<Record<string, boolean> | null>(null)
+  const [saved, setSaved] = useState(false)
+  useEffect(() => {
+    get(`/t/${tid}/notification-settings`).then(setP).catch(() => {})
+  }, [tid])
+  if (!p) return null
+  const items: [string, string][] = [
+    ['email_assigned', '自分が作業者になったとき'],
+    ['email_mention', 'コメントでメンションされたとき'],
+    ['email_comment', '自分のレコードにコメントがあったとき'],
+    ['email_status', '自分のレコードの処理が完了したとき'],
+  ]
+  const save = async (next: Record<string, boolean>) => {
+    setP(next)
+    setSaved(false)
+    const { mail_enabled: _m, ...body } = next
+    await put(`/t/${tid}/notification-settings`, body)
+    setSaved(true)
+  }
+  return (
+    <section className="panel stack">
+      <h2>メール通知</h2>
+      {!p.mail_enabled && <p className="muted small">このサーバーではメール送信が設定されていません（アプリ内通知のみ届きます）。</p>}
+      {items.map(([k, l]) => (
+        <label key={k} className="check">
+          <input type="checkbox" checked={!!p[k]} disabled={!p.mail_enabled} onChange={(e) => save({ ...p, [k]: e.target.checked })} /> {l}
+        </label>
+      ))}
+      {saved && <span className="ok-text">保存しました</span>}
+    </section>
+  )
+}

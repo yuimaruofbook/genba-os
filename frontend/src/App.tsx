@@ -3,7 +3,7 @@ import { post } from './api'
 import { Loading } from './components/ui'
 import { AppEditor } from './pages/AppEditor'
 import { AppNew } from './pages/AppNew'
-import { Login, Signup } from './pages/Auth'
+import { ForgotPassword, Login, ResetPassword, Signup } from './pages/Auth'
 import { Home } from './pages/Home'
 import { Account, NotFound, Notifications } from './pages/Misc'
 import { Org } from './pages/Org'
@@ -19,6 +19,9 @@ export default function App() {
   const invite = match('/invite/:token', path)
   if (loading) return <Loading />
   if (invite) return <Signup invite={invite.token} />
+  const reset = match('/reset/:token', path)
+  if (reset) return <ResetPassword token={reset.token} />
+  if (path === '/forgot') return <ForgotPassword />
   if (!me) {
     if (path === '/signup') return <Signup />
     return <Login />

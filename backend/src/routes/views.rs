@@ -31,6 +31,12 @@ pub struct ViewConfig {
     pub sort: Option<SortSpec>,
     #[serde(default)]
     pub card_fields: Vec<String>,
+    /// カンバン: 列に使うフィールド（ドロップダウン・ラジオ・$status）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_field: Option<String>,
+    /// カレンダー: 日付フィールド
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_field: Option<String>,
 }
 
 pub struct ViewRow {
@@ -108,7 +114,7 @@ fn check(r: &ViewReq) -> AppResult<()> {
     if r.name.trim().is_empty() || r.name.chars().count() > 100 {
         return Err(bad("ビュー名を1〜100文字で入力してください"));
     }
-    if !matches!(r.kind.as_str(), "list" | "card") {
+    if !matches!(r.kind.as_str(), "list" | "card" | "kanban" | "calendar") {
         return Err(bad("ビューの種類が不正です"));
     }
     if r.config.filters.len() > 30 || r.config.columns.len() > 100 {

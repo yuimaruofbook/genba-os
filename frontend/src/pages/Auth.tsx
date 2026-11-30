@@ -55,6 +55,9 @@ export function Login() {
         <button className="btn primary block" disabled={busy}>{busy ? 'ログイン中…' : 'ログイン'}</button>
       </form>
       <p className="center small">
+        <a href="#/forgot">パスワードをお忘れの方</a>
+      </p>
+      <p className="center small">
         アカウントをお持ちでない方は <a href="#/signup">新規登録（無料）</a>
       </p>
     </AuthShell>
@@ -155,6 +158,72 @@ export function Signup({ invite }: { invite?: string }) {
         すでにアカウントをお持ちの方は <a href="#/login">ログイン</a>
         {invite && '（ログイン後にこのリンクを再度開いてください）'}
       </p>
+    </AuthShell>
+  )
+}
+
+export function ForgotPassword() {
+  const [email, setEmail] = useState('')
+  const [done, setDone] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setError(null)
+    try {
+      await post('/auth/forgot', { email })
+      setDone(true)
+    } catch (err) {
+      setError(errorMessage(err))
+    }
+  }
+  return (
+    <AuthShell title="パスワードの再設定">
+      {done ? (
+        <p className="ok-box">登録済みのメールアドレスであれば、再設定用のリンクを送信しました。1時間以内に手続きしてください。</p>
+      ) : (
+        <form onSubmit={submit} className="stack">
+          <ErrorBox error={error} />
+          <label>
+            登録したメールアドレス
+            <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required autoComplete="email" />
+          </label>
+          <button className="btn primary block">再設定メールを送る</button>
+        </form>
+      )}
+      <p className="center small"><a href="#/login">ログインに戻る</a></p>
+    </AuthShell>
+  )
+}
+
+export function ResetPassword({ token }: { token: string }) {
+  const [pw, setPw] = useState('')
+  const [done, setDone] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setError(null)
+    try {
+      await post('/auth/reset', { token, password: pw })
+      setDone(true)
+    } catch (err) {
+      setError(errorMessage(err))
+    }
+  }
+  return (
+    <AuthShell title="新しいパスワードを設定">
+      {done ? (
+        <p className="ok-box">パスワードを変更しました。新しいパスワードでログインしてください。</p>
+      ) : (
+        <form onSubmit={submit} className="stack">
+          <ErrorBox error={error} />
+          <label>
+            新しいパスワード（8文字以上）
+            <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} required minLength={8} autoComplete="new-password" />
+          </label>
+          <button className="btn primary block">変更する</button>
+        </form>
+      )}
+      <p className="center small"><a href="#/login">ログインへ</a></p>
     </AuthShell>
   )
 }

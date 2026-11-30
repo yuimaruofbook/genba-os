@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api, del, errorMessage, get, post, put, qs } from '../api'
 import { cellText, FieldInput, sysCellText } from '../components/fields'
+import { CalendarView, KanbanView } from '../components/BoardViews'
 import { FilterEditor } from '../components/FilterEditor'
 import { Empty, ErrorBox, Loading, Modal } from '../components/ui'
 import { recordTitle, SYSTEM_FIELDS } from '../format'
@@ -183,7 +184,7 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
           <option value="">（すべてのレコード）</option>
           {views.map((v) => (
             <option key={v.id} value={v.id}>
-              {v.kind === 'card' ? '▦ ' : '☰ '}
+              {({ card: '▦ ', kanban: '▥ ', calendar: '📅 ', list: '☰ ' } as const)[v.kind]}
               {v.name}
               {v.shared ? '' : '（個人）'}
             </option>
@@ -243,7 +244,11 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
         </div>
       )}
 
-      {data === null ? (
+      {view?.kind === 'kanban' ? (
+        <KanbanView app={app} view={view} params={listParams} />
+      ) : view?.kind === 'calendar' ? (
+        <CalendarView app={app} view={view} params={listParams} />
+      ) : data === null ? (
         <Loading />
       ) : records.length === 0 ? (
         <Empty>
@@ -325,7 +330,7 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
         </div>
       )}
 
-      {data && data.total > 0 && (
+      {data && data.total > 0 && view?.kind !== 'kanban' && view?.kind !== 'calendar' && (
         <div className="pager">
           <span className="muted">
             {data.total.toLocaleString()}件中 {page * size + 1}〜{Math.min(data.total, (page + 1) * size)}件
@@ -375,7 +380,7 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
 function ViewEditor({ app, view, initialFilters, onClose, onSaved }: { app: AppDef; view: ViewDef | null; initialFilters: Condition[]; onClose: () => void; onSaved: (id: number | null) => void }) {
   const { tid } = useTenant()
   const [name, setName] = useState(view?.name ?? '')
-  const [kind, setKind] = useState<'list' | 'card'>(view?.kind ?? 'list')
+  const [kind, setKind] = useState<ViewDef['kind']>(view?.kind ?? 'list')
   const [shared, setShared] = useState(view?.shared ?? app.perms.manage)
   const [cfg, setCfg] = useState<ViewConfig>(view?.config ?? { columns: defaultColumns(app), filters: initialFilters, sort: null, card_fields: [] })
   const [error, setError] = useState<string | null>(null)
@@ -383,7 +388,7 @@ function ViewEditor({ app, view, initialFilters, onClose, onSaved }: { app: AppD
     ...app.fields.filter((f) => f.type !== 'section').map((f) => ({ code: f.code, label: f.label })),
     ...SYSTEM_FIELDS.filter((s) => app.settings.workflow.enabled || (s.code !== '$status' && s.code !== '$assignee')).map((s) => ({ code: s.code, label: s.label })),
   ]
-  const key = kind === 'card' ? 'card_fields' : 'columns'
+  const key = kind === 'list' ? 'columns' : 'card_fields'
   const selectedCols: string[] = (cfg[key] as string[] | undefined) ?? []
 
   const save = async () => {
@@ -433,11 +438,42 @@ function ViewEditor({ app, view, initialFilters, onClose, onSaved }: { app: AppD
           </label>
           <label>
             表示形式
-            <select value={kind} onChange={(e) => setKind(e.target.value as 'list' | 'card')}>
+            <select value={kind} onChange={(e) => setKind(e.target.value as ViewDef['kind'])}>
               <option value="list">リスト（表）</option>
               <option value="card">カード</option>
+              <option value="kanban">カンバン</option>
+              <option value="calendar">カレンダー</option>
             </select>
           </label>
+          {kind === 'kanban' && (
+            <label>
+              列にする項目
+              <select value={cfg.group_field ?? ''} onChange={(e) => setCfg({ ...cfg, group_field: e.target.value || null })}>
+                <option value="">選択…</option>
+                {app.settings.workflow.enabled && <option value="$status">ステータス</option>}
+                {app.fields
+                  .filter((f) => f.type === 'dropdown' || f.type === 'radio')
+                  .map((f) => (
+                    <option key={f.code} value={f.code}>{f.label}</option>
+                  ))}
+              </select>
+            </label>
+          )}
+          {kind === 'calendar' && (
+            <label>
+              日付の項目
+              <select value={cfg.date_field ?? ''} onChange={(e) => setCfg({ ...cfg, date_field: e.target.value || null })}>
+                <option value="">選択…</option>
+                {app.fields
+                  .filter((f) => f.type === 'date' || f.type === 'datetime')
+                  .map((f) => (
+                    <option key={f.code} value={f.code}>{f.label}</option>
+                  ))}
+                <option value="$created_at">作成日時</option>
+                <option value="$updated_at">更新日時</option>
+              </select>
+            </label>
+          )}
         </div>
         {app.perms.manage ? (
           <label className="check">
@@ -447,7 +483,7 @@ function ViewEditor({ app, view, initialFilters, onClose, onSaved }: { app: AppD
           <p className="muted small">このビューはあなた専用です（共有ビューはアプリ管理者が作成できます）</p>
         )}
         <div>
-          <div className="label-like">{kind === 'card' ? 'カードに表示する項目' : '表示する列'}（クリックで追加・削除）</div>
+          <div className="label-like">{kind === 'list' ? '表示する列' : 'カードに表示する項目'}（クリックで追加・削除）</div>
           <div className="col-picker">
             {all.map((c) => {
               const idx = selectedCols.indexOf(c.code)
