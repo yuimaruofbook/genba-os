@@ -635,3 +635,8 @@ a.stat-card:hover { border-color: var(--primary); }
 .status.tone-done { background: var(--ok-weak); color: var(--ok); }
 .view-tabs { overflow-y: hidden; scrollbar-width: none; }
 .view-tabs::-webkit-scrollbar { display: none; }
+
+/* ---------- テンプレートの分類・検索 ---------- */
+.tpl-filter { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 16px; margin-bottom: 12px; }
+.tpl-filter .view-tabs { flex: 1 1 520px; margin: 0; }
+.tpl-filter input[type='search'] { flex: 0 1 300px; min-width: 200px; }

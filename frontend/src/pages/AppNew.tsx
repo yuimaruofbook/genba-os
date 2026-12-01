@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { errorMessage, post } from '../api'
 import { Icon } from '../components/icons'
 import { ErrorBox } from '../components/ui'
@@ -6,7 +6,7 @@ import { toast } from '../feedback'
 import { FIELD_TYPE_LABELS } from '../format'
 import { navigate } from '../router'
 import { useSession, useTenant } from '../session'
-import { TEMPLATES, type Template } from '../templates'
+import { CATEGORIES, TEMPLATES, templatesIn, type Category, type Template } from '../templates'
 
 const AI_EXAMPLES = ['建設現場の安全パトロール記録', '社用車の予約と走行記録', '備品の貸出管理（返却期限あり）', '採用候補者の選考管理']
 
@@ -14,6 +14,13 @@ export function AppNew() {
   const { tid, reloadApps, aiEnabled, isAdmin } = useTenant()
   const { me } = useSession()
   const [sel, setSel] = useState<Template>(TEMPLATES[0])
+  const [cat, setCat] = useState<Category>('おすすめ')
+  const [q, setQ] = useState('')
+  const shown = useMemo(() => {
+    const k = q.trim().toLowerCase()
+    if (!k) return [TEMPLATES[0], ...templatesIn(cat)]
+    return TEMPLATES.filter((t) => [t.name, t.description, t.category ?? '', ...(t.highlights ?? []), ...t.fields.map((f) => f.label)].join(' ').toLowerCase().includes(k))
+  }, [cat, q])
   const [withSamples, setWithSamples] = useState(true)
   const [progress, setProgress] = useState<string | null>(null)
   const [name, setName] = useState('')
@@ -153,9 +160,21 @@ export function AppNew() {
         )}
       </section>
 
-      <div className="label-like">テンプレートから選ぶ</div>
+      <div className="label-like">テンプレートから選ぶ（{TEMPLATES.length - 1}種類）</div>
+      <div className="tpl-filter">
+        <div className="view-tabs" role="tablist" aria-label="テンプレートの分類">
+          {CATEGORIES.map((c) => (
+            <button key={c} role="tab" aria-selected={cat === c && !q} className={'view-tab' + (cat === c && !q ? ' active' : '')} onClick={() => { setCat(c); setQ('') }}>
+              {c}
+              <span className="tag">{templatesIn(c).length}</span>
+            </button>
+          ))}
+        </div>
+        <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="テンプレートを検索（例: 承認、在庫、安全）" aria-label="テンプレートを検索" />
+      </div>
       <div className="template-grid">
-        {TEMPLATES.map((t) => (
+        {shown.length === 0 && <p className="muted">「{q}」に合うテンプレートはありません。空のアプリから作るか、AI に作ってもらえます。</p>}
+        {shown.map((t) => (
           <button key={t.key} className={'template-card' + (sel.key === t.key ? ' selected' : '')} onClick={() => setSel(t)}>
             <div className="app-icon">{t.icon}</div>
             <div>
