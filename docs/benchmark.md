@@ -107,14 +107,46 @@ NocoBase（kintone に最も近い OSS のノーコード業務アプリ基盤�
 NocoBase の一覧は `pageSize=100`（件数 `meta.count` 付き）、一括投入は `create` に500件の配列を渡す方式で行った。
 生データ: [bench-results/compare-nocobase-2026-11-30.json](bench-results/compare-nocobase-2026-11-30.json)
 
+### Baserow 2.4.3 との比較（参考値・2026年12月1日）
+
+Baserow は Docker 前提だが、このPCでは仮想化機能が無効で Docker/WSL を使えないため、
+**公式ソース（タグ 2.4.3）を Windows 上でそのまま動かす非公式構成**で計測した。条件:
+
+- オープンソース版のみ（`BASEROW_OSS_ONLY=1`）、PostgreSQL 17.12 と Redis 8.12（Windows 版）を 127.0.0.1 で使用
+- API サーバーは uvicorn（ASGI）。Windows では複数ワーカー起動が失敗するため **1ワーカー**（公式 Docker 既定は3ワーカー）
+- Windows に無い `os.register_at_fork` を何もしない関数で補う起動時シム、PostgreSQL 配布物で欠けていた UTC タイムゾーン定義の補完を行った（Baserow のコード自体は無改変）
+- DB 接続の再利用（`BASEROW_CONN_MAX_AGE=300`）を有効にした（Baserow に有利な設定）
+
+| 操作（10万件, p50） | 現場OS | Baserow 2.4.3 | 現場OS の速さ |
+|---|---:|---:|---:|
+| データ投入（10万件） | **10.0 秒** | 207.7 秒 | 20.8倍 |
+| 一覧100件 | **5.4 ms** | 90.3 ms | 16.6倍 |
+| 一覧100件（5万件目から） | **7.9 ms** | 97.9 ms | 12.3倍 |
+| 数値で並び替え | **5.5 ms** | 121.7 ms | 22.0倍 |
+| 日付で並び替え | **5.7 ms** | 119.3 ms | 20.9倍 |
+| 選択肢で絞り込み＋件数 | **2.9 ms** | 106.1 ms | 36.0倍 |
+| 数値の範囲で絞り込み | **2.3 ms** | 99.7 ms | 44.2倍 |
+| 複数選択で絞り込み | **4.8 ms** | 162.4 ms | 33.9倍 |
+| 部分一致検索 | **2.3 ms** | 122.1 ms | 53.9倍 |
+| 1件取得 | **0.6 ms** | 70.5 ms | 119.6倍 |
+| 1件作成 | **1.1 ms** | 172.1 ms | 161.7倍 |
+| 1件更新 | **1.1 ms** | 186.1 ms | 176.3倍 |
+| 同時32並列スループット | **694 req/s** | 26 req/s | 26.8倍 |
+
+**全13項目で現場OSが上回り、件数（区分=開発）はどちらも 20,000 件で一致**。
+ただし、この構成では Baserow の認証付き API が**どの操作でも最低約70ms**かかっており（認証不要の `/api/settings/` は約4ms）、
+Windows 非公式構成に起因する固定的な遅延を含んでいる可能性が高い。**倍率の大きさは Baserow 本来の性能を表すものではなく、参考値として扱うこと。**
+公式の Linux/Docker 環境での再計測は、PCの仮想化機能を有効にした後に行う予定。
+生データ: [bench-results/compare-baserow-2026-12-01.json](bench-results/compare-baserow-2026-12-01.json)
+
 ### まとめ
 
-同じPC・同じ10万件で計測した **OSS 競合3製品（NocoDB / Directus / NocoBase）すべてに対し、全13項目で現場OSが上回った**。
+同じPCで計測した **OSS 競合4製品（NocoDB / Directus / NocoBase / Baserow）すべてに対し、全13項目で現場OSが上回った**。
+NocoDB・Directus・NocoBase は各製品の推奨または既定に近い構成での比較、Baserow は上記の非公式構成での参考値。
 
 ### 計測できなかった競合
 
-- **Baserow**: Docker Desktop（管理者権限でのインストール）と PostgreSQL・Redis が前提のため未計測
-- **kintone / Airtable / Notion**: SaaS のみ。下の「公開されている仕様・料金」で比較
+- **kintone / Airtable / Notion**: SaaS のみ。同じ条件での負荷計測には有料アカウントが必要で、規約上も大量アクセスは不適切なため、下の「公開されている仕様・料金」で比較
 
 ### 再現方法
 

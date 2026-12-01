@@ -334,6 +334,74 @@ async function nocobaseSetup(base) {
   }
 }
 
+// ------------------------------------------------------------ Baserow
+async function baserowSetup(base) {
+  const id = Date.now().toString(36)
+  const email = args.baserowEmail ?? `bench-${id}@example.com`
+  const password = args.baserowPassword ?? 'Bench-local-only-2026!'
+  let token
+  try {
+    token = (await http(base, 'POST', '/api/user/token-auth/', { email, password })).json.access_token
+  } catch {
+    token = (await http(base, 'POST', '/api/user/', { name: 'Bench', email, password, authenticate: true })).json.access_token
+  }
+  const h = { authorization: `JWT ${token}` }
+  const api = (m, p, b) => http(base, m, p, b, h).then((x) => x.json)
+  const ws = await api('POST', '/api/workspaces/', { name: `bench_${id}` })
+  const db = await api('POST', `/api/applications/workspace/${ws.id}/`, { name: 'bench', type: 'database' })
+  // 1列（title）だけの空テーブルを作り、残りの列を追加する
+  const table = await api('POST', `/api/database/tables/database/${db.id}/`, { name: 'bench', data: [['title']], first_row_header: true })
+  const T = table.id
+  const addField = (f) => api('POST', `/api/database/fields/table/${T}/`, f)
+  await addField({ name: 'amount', type: 'number', number_decimal_places: 0 })
+  await addField({ name: 'qty', type: 'number', number_decimal_places: 0 })
+  const cat = await addField({ name: 'cat', type: 'single_select', select_options: CATS.map((v) => ({ value: v, color: 'blue' })) })
+  await addField({ name: 'day', type: 'date', date_format: 'ISO', date_include_time: false })
+  const tags = await addField({ name: 'tags', type: 'multiple_select', select_options: ['A', 'B', 'C'].map((v) => ({ value: v, color: 'green' })) })
+  await addField({ name: 'memo', type: 'long_text' })
+  const catId = Object.fromEntries(cat.select_options.map((o) => [o.value, o.id]))
+  const tagId = Object.fromEntries(tags.select_options.map((o) => [o.value, o.id]))
+  const R = `/api/database/rows/table/${T}`
+  const Q = 'user_field_names=true'
+  const CH = Number(args.baserowChunk ?? 200) // Baserow の一括作成は1回200件まで
+  const t0 = performance.now()
+  for (let done = 0; done < N; done += CH) {
+    const items = []
+    for (let i = done; i < Math.min(N, done + CH); i++) {
+      const x = row(i)
+      items.push({ ...x, cat: catId[x.cat], tags: [tagId[x.tags]] })
+    }
+    await api('POST', `${R}/batch/?${Q}`, { items })
+    if (done % 10000 === 0) process.stdout.write(`\r  Baserow seeding ${done}/${N}`)
+  }
+  process.stdout.write('\n')
+  const seed = (performance.now() - t0) / 1000
+  const first = (await api('GET', `${R}/?${Q}&size=1`)).results[0].id // 既定の並びは行番号の昇順
+  const enc = encodeURIComponent
+  const L = `${R}/?${Q}&size=100`
+  return {
+    seed,
+    ops: {
+      list100: () => api('GET', L),
+      offset: () => api('GET', `${L}&page=${N / 2 / 100 + 1}`),
+      sortNumber: () => api('GET', `${L}&order_by=-amount`),
+      sortDate: () => api('GET', `${L}&order_by=day`),
+      filterEq: () => api('GET', `${L}&filter__cat__single_select_equal=${catId['開発']}`),
+      filterRange: () => api('GET', `${L}&filter__amount__higher_than_or_equal=50000&filter__amount__lower_than=51000`),
+      filterMulti: () => api('GET', `${L}&filter__tags__multiple_select_has=${tagId.B}`),
+      search: () => api('GET', `${L}&filter__title__contains=${enc('No.98765')}`),
+      getOne: (i) => api('GET', `${R}/${first + ((i * 997) % N)}/?${Q}`),
+      create: (i) => api('POST', `${R}/?${Q}`, { title: `new ${i}`, amount: 100, qty: 2, cat: catId['営業'], day: '2026-11-30' }),
+      update: (i) => api('PATCH', `${R}/${first}/?${Q}`, { amount: 1000 + i }),
+      mixed: (k) =>
+        k % 5 === 0
+          ? api('POST', `${R}/?${Q}`, { title: `c${k}`, amount: k, qty: 1, cat: catId['その他'] })
+          : api('GET', `${L}&page=${Math.floor(((k * 131) % N) / 100) + 1}`),
+    },
+    check: async () => (await api('GET', `${R}/?${Q}&size=1&filter__cat__single_select_equal=${catId['開発']}`)).count,
+  }
+}
+
 // ------------------------------------------------------------ 実行
 const LABELS = {
   list100: '一覧100件',
@@ -369,8 +437,9 @@ if (args.genba) res.genba = await run('現場OS', genbaSetup, args.genba)
 if (args.nocodb) res.nocodb = await run('NocoDB', nocoSetup, args.nocodb)
 if (args.directus) res.directus = await run('Directus', directusSetup, args.directus)
 if (args.nocobase) res.nocobase = await run('NocoBase', nocobaseSetup, args.nocobase)
+if (args.baserow) res.baserow = await run('Baserow', baserowSetup, args.baserow)
 
-const others = [['nocodb', 'NocoDB'], ['directus', 'Directus'], ['nocobase', 'NocoBase']].filter(([k]) => res[k])
+const others = [['nocodb', 'NocoDB'], ['directus', 'Directus'], ['nocobase', 'NocoBase'], ['baserow', 'Baserow']].filter(([k]) => res[k])
 if (res.genba && others.length) {
   console.log('\n=== 比較（p50。括弧内は 現場OS が何倍速いか） ===')
   console.log(`| 操作 | 現場OS | ${others.map(([, n]) => n).join(' | ')} |\n|---|---:|${others.map(() => '---:').join('|')}|`)
