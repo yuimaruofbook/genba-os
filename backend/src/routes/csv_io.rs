@@ -112,7 +112,7 @@ pub async fn import(
 ) -> AppResult<Json<Value>> {
     let members = members_of(&st, &ctx.tid).await?;
     let by_email: HashMap<String, String> = members.iter().map(|m| (m.email.to_lowercase(), m.id.clone())).collect();
-    let sc = SaveCtx { tid: ctx.tid.clone(), actor: ctx.actor(), members: members.iter().map(|m| m.id.clone()).collect() };
+    let sc = SaveCtx { tid: ctx.tid.clone(), actor: ctx.actor(), members: members.iter().map(|m| m.id.clone()).collect(), via: None };
     let v = ctx
         .db
         .call(move |c| {

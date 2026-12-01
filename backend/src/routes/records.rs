@@ -21,7 +21,7 @@ use crate::{
         Field,
     },
     perm::{self, Access, Actor, AppPerms},
-    outbox, search,
+    automation, outbox, search,
     util::{is_valid_code, like_pattern, now},
     AppState,
 };
@@ -407,6 +407,8 @@ pub struct SaveCtx {
     pub tid: String,
     pub actor: Actor,
     pub members: HashSet<String>,
+    /// 自動化からの変更なら自動化名（自動化の連鎖を起こさない）
+    pub via: Option<String>,
 }
 
 fn as_str(v: Value) -> Result<String, String> {
@@ -899,6 +901,7 @@ pub fn insert_record(c: &Connection, sc: &SaveCtx, app: &AppRow, values: Map<Str
         revision: 1,
     };
     outbox::webhook_event(c, &sc.tid, app, "record.created", &rec.to_json())?;
+    automation::record_event(c, &sc.tid, app, "record.created", rec.id, &json!({}), sc.via.is_some())?;
     Ok(rec)
 }
 
@@ -929,13 +932,14 @@ pub fn update_record(
     search::fts_upsert(c, old.id, &search_text(app, &values))?;
     search::multi_sync(c, &sc.tid, app, old.id, &values, &old.assignees)?;
     link_files(c, &sc.tid, app, old.id, &values)?;
-    add_history(c, &sc.tid, app.id, old.id, &sc.actor.uid, "update", json!({"changes": changes}))?;
+    add_history(c, &sc.tid, app.id, old.id, &sc.actor.uid, "update", json!({"changes": changes, "via": sc.via}))?;
     let mut r = old.clone();
     r.data = values;
     r.updated_by = sc.actor.uid.clone();
     r.updated_at = ts;
     r.revision += 1;
     outbox::webhook_event(c, &sc.tid, app, "record.updated", &json!({"record": r.to_json(), "changes": changes}))?;
+    automation::record_event(c, &sc.tid, app, "record.updated", r.id, &json!({"changes": changes}), sc.via.is_some())?;
     Ok(Some(r))
 }
 
@@ -968,9 +972,10 @@ fn file_ids_of(app: &AppRow, rec: &RecordRow) -> Vec<String> {
         .collect()
 }
 
-fn delete_record_tx(c: &Connection, tid: &str, app: &AppRow, rec: &RecordRow) -> AppResult<Vec<String>> {
+fn delete_record_tx(c: &Connection, tid: &str, app: &AppRow, rec: &RecordRow, suppress: bool) -> AppResult<Vec<String>> {
     let fids = file_ids_of(app, rec);
     outbox::webhook_event(c, tid, app, "record.deleted", &rec.to_json())?;
+    automation::record_event(c, tid, app, "record.deleted", rec.id, &json!({"record": rec.to_json()}), suppress)?;
     for t in ["comments", "record_history"] {
         c.execute(&format!("DELETE FROM {t} WHERE tenant_id = ?1 AND app_id = ?2 AND record_id = ?3"), params![tid, app.id, rec.id])?;
     }
@@ -1103,7 +1108,7 @@ pub struct RecordInput {
 }
 
 async fn save_ctx(st: &AppState, ctx: &TenantCtx) -> AppResult<SaveCtx> {
-    Ok(SaveCtx { tid: ctx.tid.clone(), actor: ctx.actor(), members: member_ids(st, &ctx.tid).await? })
+    Ok(SaveCtx { tid: ctx.tid.clone(), actor: ctx.actor(), members: member_ids(st, &ctx.tid).await?, via: ctx.via_automation.clone() })
 }
 
 pub async fn create(
@@ -1183,6 +1188,7 @@ pub async fn delete(
     Path((_, aid, rid)): Path<(String, i64, i64)>,
 ) -> AppResult<Json<Value>> {
     let (tid, actor) = (ctx.tid.clone(), ctx.actor());
+    let via = ctx.via_automation.is_some();
     let fids = ctx
         .db
         .call(move |c| {
@@ -1191,7 +1197,7 @@ pub async fn delete(
                 return Err(forbidden());
             }
             let tx = c.transaction()?;
-            let fids = delete_record_tx(&tx, &tid, &app, &rec)?;
+            let fids = delete_record_tx(&tx, &tid, &app, &rec, via)?;
             audit(&tx, &tid, &actor.uid, "record.delete", &format!("{aid}/{rid}"), json!({}))?;
             tx.commit()?;
             Ok(fids)
@@ -1270,6 +1276,7 @@ pub async fn bulk_delete(
         return Err(bad("一括削除できるのは1〜500件です"));
     }
     let (tid, actor) = (ctx.tid.clone(), ctx.actor());
+    let via = ctx.via_automation.is_some();
     let (n, fids) = ctx
         .db
         .call(move |c| {
@@ -1287,7 +1294,7 @@ pub async fn bulk_delete(
                 if !access.can_see(&rec.created_by, &rec.assignees) {
                     continue;
                 }
-                fids.extend(delete_record_tx(&tx, &tid, &app, &rec)?);
+                fids.extend(delete_record_tx(&tx, &tid, &app, &rec, via)?);
                 n += 1;
             }
             audit(&tx, &tid, &actor.uid, "record.bulk_delete", &aid.to_string(), json!({"ids": r.ids}))?;
@@ -1310,6 +1317,7 @@ pub async fn run_action(
     Json(r): Json<ActionReq>,
 ) -> AppResult<Json<Value>> {
     let (tid, actor) = (ctx.tid.clone(), ctx.actor());
+    let via = ctx.via_automation.is_some();
     let v = ctx
         .db
         .call(move |c| {
@@ -1339,6 +1347,7 @@ pub async fn run_action(
                 r2.status = Some(to.name.clone());
                 r2.assignees = assignees.clone();
                 outbox::webhook_event(&tx, &tid, &app, "record.status", &json!({"record": r2.to_json(), "action": act.name, "from": act.from, "to": act.to}))?;
+                automation::record_event(&tx, &tid, &app, "record.status", rid, &json!({"action": act.name, "from": act.from, "to": act.to}), via)?;
             }
             add_history(&tx, &tid, aid, rid, &actor.uid, "status", json!({"action": act.name, "from": act.from, "to": act.to}))?;
             notify(

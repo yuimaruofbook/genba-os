@@ -1,8 +1,13 @@
+mod admin;
+mod ai;
 mod auth;
+mod automation;
 mod calc;
 mod db;
 mod error;
+mod mcp;
 mod model;
+mod openapi;
 mod outbox;
 mod perm;
 mod routes;
@@ -173,6 +178,7 @@ async fn main() {
     let (kicker, rx) = outbox::channel();
     let state = AppState(Arc::new(Inner { store, config: config.clone(), login_attempts: Mutex::new(HashMap::new()), kicker }));
     outbox::spawn_worker(state.clone(), rx);
+    automation::spawn_scheduler(state.clone());
 
     let mut app = Router::new().nest("/api", routes::router(config.auth_mode == "password"));
     app = match &config.static_dir {

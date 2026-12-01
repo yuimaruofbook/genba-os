@@ -1,10 +1,10 @@
-mod account;
-mod apps;
+pub mod account;
+pub mod apps;
 mod csv_io;
 mod files;
 mod org;
-mod records;
-mod views;
+pub mod records;
+pub mod views;
 
 use axum::{
     routing::{get, post, put},
@@ -52,6 +52,24 @@ pub fn router(password_auth: bool) -> Router<AppState> {
         .route("/t/{tid}/apps/{aid}/duplicate", post(apps::duplicate))
         .route("/t/{tid}/apps/{aid}/webhook-deliveries", get(apps::webhook_deliveries))
         .route("/t/{tid}/apps/{aid}/webhooks/{wid}/test", post(apps::webhook_test))
+        // 自動化（ワークフロー）
+        .route("/t/{tid}/automations", get(crate::automation::list).post(crate::automation::create))
+        .route("/t/{tid}/automations/{id}", get(crate::automation::get_one).put(crate::automation::update).delete(crate::automation::delete))
+        .route("/t/{tid}/automations/{id}/run", post(crate::automation::run_now))
+        .route("/t/{tid}/automation-runs", get(crate::automation::runs))
+        .route("/t/{tid}/automation-runs/{run_id}", get(crate::automation::run_detail))
+        .route("/t/{tid}/apps/{aid}/manual-automations", get(crate::automation::manual_for_app))
+        .route("/hooks/{token}", post(crate::automation::receive_hook))
+        // MCP・API 仕様・管理
+        .route("/mcp", post(crate::mcp::handle).get(crate::mcp::get_stream))
+        .route("/openapi.json", get(crate::openapi::openapi))
+        .route("/llms.txt", get(crate::openapi::llms_txt))
+        .route("/t/{tid}/admin/overview", get(crate::admin::overview))
+        // AI
+        .route("/t/{tid}/ai/settings", get(crate::ai::get_settings).put(crate::ai::put_settings))
+        .route("/t/{tid}/ai/test", post(crate::ai::test))
+        .route("/t/{tid}/ai/generate-app", post(crate::ai::generate_app))
+        .route("/t/{tid}/apps/{aid}/ai/query", post(crate::ai::nl_query))
         // ビュー
         .route("/t/{tid}/apps/{aid}/views", get(views::list).post(views::create))
         .route("/t/{tid}/apps/{aid}/views/{vid}", put(views::update).delete(views::delete))

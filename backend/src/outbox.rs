@@ -111,7 +111,7 @@ pub fn mail_notification(c: &Connection, tid: &str, user: &str, kind: &str, subj
     Ok(())
 }
 
-fn enqueue(c: &Connection, tid: &str, kind: &str, payload: &Value) -> AppResult<()> {
+pub(crate) fn enqueue(c: &Connection, tid: &str, kind: &str, payload: &Value) -> AppResult<()> {
     let ts = now();
     c.execute(
         "INSERT INTO outbox (tenant_id, kind, payload, next_at, created_at) VALUES (?1, ?2, ?3, ?4, ?4)",
@@ -194,6 +194,7 @@ async fn process_tenant(st: &AppState, tid: &str) -> AppResult<bool> {
     for it in items {
         let res = match it.kind.as_str() {
             "webhook" => deliver_webhook(st, &it.payload).await,
+            "automation" => crate::automation::deliver(st, tid, &it.payload).await,
             "mail" => deliver_mail(st, &it.payload).await,
             _ => Ok(0),
         };
@@ -408,4 +409,57 @@ mod tests {
             assert!(!is_forbidden_ip(ip.parse().unwrap()), "{ip}");
         }
     }
+}
+
+/// 自動化の「HTTP リクエスト」ステップ。Webhook と同じ SSRF 対策（内部ネットワーク宛ては拒否、リダイレクトは追わない）
+pub async fn http_call(st: &AppState, method: &str, url: &str, headers: &Value, body: Option<&Value>) -> Result<Value, String> {
+    let url = reqwest::Url::parse(url.trim()).map_err(|e| format!("URL が不正です: {e}"))?;
+    let allow_private = st.config.webhook_allow_private;
+    if url.scheme() != "https" && !(allow_private && url.scheme() == "http") {
+        return Err("https 以外の URL には送信できません（社内向けは GENBA_WEBHOOK_ALLOW_PRIVATE=true）".into());
+    }
+    let addr = resolve_safe(&url, allow_private).await?;
+    let host = url.host_str().unwrap_or_default().to_string();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .user_agent("GenbaOS-Automation/1.0")
+        .resolve(&host, addr)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let m = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| "HTTP メソッドが不正です".to_string())?;
+    let mut rb = client.request(m, url);
+    let mut has_ct = false;
+    if let Some(h) = headers.as_object() {
+        for (k, v) in h {
+            let v = crate::model::value_text(v);
+            has_ct |= k.eq_ignore_ascii_case("content-type");
+            rb = rb.header(k.as_str(), v);
+        }
+    }
+    if let Some(b) = body {
+        match b {
+            Value::String(s) => {
+                if !has_ct {
+                    rb = rb.header("content-type", "text/plain; charset=utf-8");
+                }
+                rb = rb.body(s.clone());
+            }
+            Value::Null => {}
+            other => {
+                if !has_ct {
+                    rb = rb.header("content-type", "application/json");
+                }
+                rb = rb.body(other.to_string());
+            }
+        }
+    }
+    let res = rb.send().await.map_err(|e| format!("送信に失敗しました: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.text().await.unwrap_or_default();
+    let parsed = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text.chars().take(20_000).collect()));
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}: {}", crate::model::value_text(&parsed).chars().take(300).collect::<String>()));
+    }
+    Ok(json!({"status": status, "body": parsed}))
 }

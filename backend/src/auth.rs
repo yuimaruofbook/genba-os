@@ -168,6 +168,8 @@ pub struct TenantCtx {
     pub role: String,
     pub db: Db,
     pub groups: Vec<String>,
+    /// 自動化から実行されている場合の自動化名（自動化の連鎖ループ防止・履歴表示に使う）
+    pub via_automation: Option<String>,
     /// 状態を変更するリクエストなら、処理後にアウトボックスのワーカーを起こす
     kick: Option<crate::outbox::Kicker>,
 }
@@ -204,6 +206,46 @@ impl FromRequestParts<AppState> for TenantCtx {
         let Path(params): Path<HashMap<String, String>> =
             Path::from_request_parts(parts, st).await.map_err(|_| AppError::NotFound)?;
         let tid = params.get("tid").cloned().ok_or(AppError::NotFound)?;
+        let mutating = !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
+        build_tenant_ctx(st, user, tid, mutating).await
+    }
+}
+
+impl TenantCtx {
+    /// 同じ利用者・テナントのコンテキストを複製する（内部から複数のハンドラーを呼ぶとき用）
+    pub fn dup(&self) -> TenantCtx {
+        TenantCtx {
+            user: self.user.clone(),
+            tid: self.tid.clone(),
+            role: self.role.clone(),
+            db: self.db.clone(),
+            groups: self.groups.clone(),
+            via_automation: self.via_automation.clone(),
+            kick: self.kick.clone(),
+        }
+    }
+}
+
+/// サーバー内部（自動化・MCP）から、指定ユーザーとしてテナントのコンテキストを作る
+pub async fn ctx_for_user(st: &AppState, tid: &str, uid: &str, via_automation: Option<String>) -> AppResult<TenantCtx> {
+    let u2 = uid.to_string();
+    let (email, name): (String, String) = st
+        .store
+        .control
+        .read(move |c| {
+            Ok(c.query_row("SELECT email, name FROM users WHERE id = ?1", [&u2], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?)
+        })
+        .await?
+        .ok_or(AppError::Forbidden("実行ユーザーが存在しません".into()))?;
+    let user = CurrentUser { id: uid.to_string(), email, name, csrf: None, token_tenant: Some(tid.to_string()), session_hash: None };
+    let mut ctx = build_tenant_ctx(st, user, tid.to_string(), true).await?;
+    ctx.via_automation = via_automation;
+    Ok(ctx)
+}
+
+pub async fn build_tenant_ctx(st: &AppState, user: CurrentUser, tid: String, mutating: bool) -> AppResult<TenantCtx> {
+    {
         if let Some(t) = &user.token_tenant {
             if t != &tid {
                 return Err(AppError::Forbidden("このAPIトークンは別のテナント用です".into()));
@@ -232,7 +274,7 @@ impl FromRequestParts<AppState> for TenantCtx {
                 Ok(rows)
             })
             .await?;
-        let kick = (!matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)).then(|| st.kicker.clone());
-        Ok(TenantCtx { user, tid, role, db, groups, kick })
+        let kick = mutating.then(|| st.kicker.clone());
+        Ok(TenantCtx { user, tid, role, db, groups, via_automation: None, kick })
     }
 }

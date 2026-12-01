@@ -192,6 +192,13 @@ impl Store {
         Ok(db)
     }
 
+    pub fn tenant_db_size(&self, tid: &str) -> u64 {
+        if !is_valid_id(tid) {
+            return 0;
+        }
+        ["", "-wal"].iter().filter_map(|s| std::fs::metadata(self.root.join("tenants").join(format!("{tid}.sqlite3{s}"))).ok()).map(|m| m.len()).sum()
+    }
+
     pub fn files_dir(&self, tid: &str) -> PathBuf {
         self.root.join("files").join(tid)
     }
@@ -255,6 +262,22 @@ CREATE TABLE password_resets (
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     used INTEGER NOT NULL DEFAULT 0
+);
+"#,
+// v3: 自動化のスケジュール実行と受信 Webhook の索引（テナントDBを開かずに探すため）
+r#"
+CREATE TABLE automation_schedules (
+    tenant_id TEXT NOT NULL,
+    automation_id INTEGER NOT NULL,
+    spec TEXT NOT NULL,
+    next_run_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, automation_id)
+);
+CREATE INDEX idx_sched_next ON automation_schedules(next_run_at);
+CREATE TABLE automation_hooks (
+    token_hash TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    automation_id INTEGER NOT NULL
 );
 "#];
 
@@ -441,6 +464,49 @@ CREATE TABLE notification_prefs (
     email_comment INTEGER NOT NULL DEFAULT 0,
     email_status INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (tenant_id, user_id)
+);
+"#,
+// v6: 自動化（ワークフロー）・実行履歴・AI 設定
+r#"
+CREATE TABLE automations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id TEXT NOT NULL,
+    app_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    trigger TEXT NOT NULL,
+    conditions TEXT NOT NULL DEFAULT '[]',
+    steps TEXT NOT NULL DEFAULT '[]',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_run_at TEXT,
+    last_status TEXT,
+    run_count INTEGER NOT NULL DEFAULT 0,
+    hook_token TEXT
+);
+CREATE INDEX idx_automations_app ON automations(tenant_id, app_id);
+CREATE TABLE automation_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id TEXT NOT NULL,
+    automation_id INTEGER NOT NULL,
+    app_id INTEGER,
+    record_id INTEGER,
+    event TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    duration_ms INTEGER,
+    steps TEXT NOT NULL DEFAULT '[]',
+    error TEXT
+);
+CREATE INDEX idx_runs_auto ON automation_runs(tenant_id, automation_id, id);
+CREATE INDEX idx_runs_time ON automation_runs(tenant_id, started_at);
+CREATE TABLE ai_settings (
+    tenant_id TEXT PRIMARY KEY,
+    settings TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 "#];
 
