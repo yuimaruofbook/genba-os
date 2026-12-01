@@ -5,14 +5,17 @@ import { ErrorBox } from '../components/ui'
 import { toast } from '../feedback'
 import { FIELD_TYPE_LABELS } from '../format'
 import { navigate } from '../router'
-import { useTenant } from '../session'
+import { useSession, useTenant } from '../session'
 import { TEMPLATES, type Template } from '../templates'
 
 const AI_EXAMPLES = ['建設現場の安全パトロール記録', '社用車の予約と走行記録', '備品の貸出管理（返却期限あり）', '採用候補者の選考管理']
 
 export function AppNew() {
   const { tid, reloadApps, aiEnabled, isAdmin } = useTenant()
+  const { me } = useSession()
   const [sel, setSel] = useState<Template>(TEMPLATES[0])
+  const [withSamples, setWithSamples] = useState(true)
+  const [progress, setProgress] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -55,13 +58,40 @@ export function AppNew() {
             }
           : undefined,
       })
+      const appId: number = r.id
+      // テンプレートに含まれるビュー・自動化・サンプルデータも作る（失敗しても続行し、最後にまとめて知らせる）
+      const problems: string[] = []
+      for (const v of sel.views ?? []) {
+        setProgress(`ビュー「${v.name}」を作成中…`)
+        await post(`/t/${tid}/apps/${appId}/views`, { name: v.name, kind: v.kind, shared: true, config: v.config }).catch((e) => problems.push(`ビュー「${v.name}」: ${errorMessage(e)}`))
+      }
+      for (const a of sel.automations ?? []) {
+        setProgress(`自動化「${a.name}」を作成中…`)
+        await post(`/t/${tid}/automations`, { app_id: appId, description: '', conditions: [], ...a }).catch((e) => problems.push(`自動化「${a.name}」: ${errorMessage(e)}`))
+      }
+      if (withSamples && sel.samples && me) {
+        const samples = sel.samples(me.user.id)
+        for (const [i, smp] of samples.entries()) {
+          setProgress(`サンプルデータを登録中…（${i + 1} / ${samples.length}）`)
+          try {
+            const d = await post(`/t/${tid}/apps/${appId}/records`, { values: smp.values })
+            for (const act of smp.actions ?? [])
+              await post(`/t/${tid}/apps/${appId}/records/${d.record.id}/actions`, typeof act === 'string' ? { action_id: act } : { action_id: act.id, comment: act.comment })
+          } catch (e) {
+            problems.push(`サンプル${i + 1}: ${errorMessage(e)}`)
+          }
+        }
+      }
       await reloadApps()
-      toast.success('アプリを作成しました')
-      navigate(sel.key === 'blank' ? `/t/${tid}/apps/${r.id}/settings` : `/t/${tid}/apps/${r.id}`)
+      if (problems.length) toast.error(`一部を作成できませんでした\n${problems.slice(0, 3).join('\n')}`)
+      else toast.success('アプリを作成しました')
+      const firstView = sel.views?.length ? '' : ''
+      navigate(sel.key === 'blank' ? `/t/${tid}/apps/${appId}/settings` : `/t/${tid}/apps/${appId}${firstView}`)
     } catch (e) {
       setError(errorMessage(e))
     } finally {
       setBusy(false)
+      setProgress(null)
     }
   }
 
@@ -131,12 +161,40 @@ export function AppNew() {
             <div>
               <div className="app-name">{t.name}</div>
               <div className="app-desc">{t.description}</div>
-              {t.fields.length > 0 && <div className="muted small">{t.fields.filter((f) => f.type !== 'section').length}項目</div>}
+              {t.fields.length > 0 && (
+                <div className="tpl-meta">
+                  <span>{t.fields.filter((f) => f.type !== 'section').length}項目</span>
+                  {t.settings?.workflow?.enabled && <span>承認フロー</span>}
+                  {!!t.views?.length && <span>ビュー{t.views.length}</span>}
+                  {!!t.automations?.length && <span>自動化{t.automations.length}</span>}
+                  {t.samples && <span>サンプル付き</span>}
+                </div>
+              )}
             </div>
           </button>
         ))}
       </div>
       <div className="panel stack">
+        {sel.highlights && (
+          <div className="tpl-highlights">
+            <b>
+              {sel.icon} {sel.name} でできること
+            </b>
+            <ul>
+              {sel.highlights.map((h) => (
+                <li key={h}>
+                  <Icon name="check" size={14} /> {h}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {sel.samples && (
+          <label className="check">
+            <input type="checkbox" checked={withSamples} onChange={(e) => setWithSamples(e.target.checked)} />
+            サンプルデータも入れて、すぐに使い方を確かめる（あとで削除できます）
+          </label>
+        )}
         <label>
           アプリ名
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder={sel.key === 'blank' ? '新しいアプリ' : sel.name.replace(/（.*）/, '')} maxLength={100} />
@@ -149,6 +207,7 @@ export function AppNew() {
             {busy ? '作成中…' : sel.key === 'blank' ? '作成してフォームを編集' : sel.key === 'ai' ? 'AI の設計で作成' : '作成する'}
           </button>
         </div>
+        {progress && <p className="muted small">{progress}</p>}
       </div>
     </div>
   )

@@ -13,6 +13,19 @@ const OPS: Record<string, [string, string][]> = {
   file: [['empty', '空である'], ['not_empty', '空でない']],
 }
 
+export const RELATIVE_DATES: [string, string][] = [
+  ['$today', '今日'],
+  ['$today-1', '昨日'],
+  ['$today+1', '明日'],
+  ['$today-6', '7日前'],
+  ['$today-29', '30日前'],
+  ['$today+7', '7日後'],
+]
+
+export function relativeDateLabel(v: string) {
+  return RELATIVE_DATES.find(([x]) => x === v)?.[1] ?? v.replace('$today', '今日')
+}
+
 export function fieldKind(app: AppDef, code: string): string {
   const sys = SYSTEM_FIELDS.find((s) => s.code === code)
   if (sys) return sys.kind
@@ -88,7 +101,19 @@ export function ConditionValue({ app, cond, onChange }: { app: AppDef; cond: Con
     )
   }
   if (kind === 'date') {
-    return <input type={f?.type === 'datetime' ? 'datetime-local' : 'date'} value={v} onChange={(e) => onChange(e.target.value)} />
+    // 「今日」「7日前」などの相対日付（毎日自動で変わる）か、日付の直接指定
+    const rel = v.startsWith('$today')
+    return (
+      <span className="row tight">
+        <select value={rel ? v : ''} onChange={(e) => onChange(e.target.value)} aria-label="日付の指定方法">
+          {RELATIVE_DATES.map(([val, label]) => (
+            <option key={val} value={val}>{label}</option>
+          ))}
+          <option value="">日付を指定…</option>
+        </select>
+        {!rel && <input type={f?.type === 'datetime' ? 'datetime-local' : 'date'} value={v} onChange={(e) => onChange(e.target.value)} />}
+      </span>
+    )
   }
   return <input value={v} inputMode={kind === 'num' ? 'decimal' : undefined} onChange={(e) => onChange(e.target.value)} placeholder="値" />
 }

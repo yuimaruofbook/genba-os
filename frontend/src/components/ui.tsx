@@ -108,7 +108,7 @@ export function UserPicker({ value, onChange, placeholder }: { value: string[]; 
           <option value="">{placeholder ?? '＋ ユーザーを追加'}</option>
           {rest.map((m) => (
             <option key={m.id} value={m.id}>
-              {m.name}（{m.email}）
+              {m.name}{m.email.endsWith(".invalid") ? "" : `（${m.email}）`}
             </option>
           ))}
         </select>

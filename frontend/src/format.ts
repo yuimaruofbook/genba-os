@@ -83,3 +83,12 @@ export function recordTitle(fields: Field[], titleField: string | null | undefin
   const v = f ? values[f.code] : ''
   return v ? String(v) : `レコード #${id}`
 }
+
+/** ステータスの色分け: 最初=下書き（灰）、差し戻し系=赤、最後=完了（緑）、それ以外=進行中（橙） */
+export function statusTone(statuses: { name: string }[], name: string): string {
+  if (/差し?戻|却下|否認|不可|NG|中止/.test(name)) return 'status tone-bad'
+  const i = statuses.findIndex((s) => s.name === name)
+  if (i === statuses.length - 1 && i > 0) return 'status tone-done'
+  if (i === 0) return 'status tone-draft'
+  return 'status tone-wip'
+}

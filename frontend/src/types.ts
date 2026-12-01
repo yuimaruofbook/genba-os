@@ -55,6 +55,8 @@ export interface ActionDef {
   to: string
   condition?: Condition | null
   executor: string
+  /** 実行時に理由・コメントを求める */
+  comment?: 'required' | 'optional' | null
 }
 
 export interface Workflow {
@@ -130,7 +132,7 @@ export interface RecordData {
 
 export interface RecordDetail {
   record: RecordData
-  actions: { id: string; name: string; to: string }[]
+  actions: { id: string; name: string; to: string; comment?: 'required' | 'optional' | null }[]
   perms: Perms
 }
 
@@ -193,6 +195,8 @@ export interface Trigger {
   to_status?: string | null
   every_minutes?: number | null
   at?: string | null
+  /** スケジュールの曜日（1=月〜7=日）。空なら毎日 */
+  days?: number[]
   /** parallel（既定）: 毎回実行 / single: 実行中なら新しい実行をスキップ */
   mode?: 'parallel' | 'single' | null
 }

@@ -7,12 +7,30 @@ import type { AppDef, Field, RecordDetail, Values } from '../types'
 import { FieldInput } from './fields'
 import { ErrorBox } from './ui'
 
-export function initialValues(app: AppDef, from?: Values): Values {
+const pad = (n: number) => String(n).padStart(2, '0')
+/** "$today" / "$today-7" / "$now" / "$me" を実際の値にする（サーバー側の resolve_dynamic と同じ規則） */
+export function resolveDynamic(v: unknown, me?: string): unknown {
+  if (typeof v !== 'string' || !v.startsWith('$')) return v
+  const d = new Date()
+  if (v === '$me') return me ?? ''
+  if (v === '$now') return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const m = v.match(/^\$today([+-]\d+)?$/)
+  if (m) {
+    const x = new Date(d.getFullYear(), d.getMonth(), d.getDate() + Number(m[1] ?? 0))
+    return `${x.getFullYear()}-${pad(x.getMonth() + 1)}-${pad(x.getDate())}`
+  }
+  return v
+}
+
+export function initialValues(app: AppDef, from?: Values, me?: string): Values {
   const v: Values = {}
   for (const f of app.fields) {
     if (f.type === 'section' || f.type === 'calc') continue
     if (from && f.code in from) v[f.code] = f.type === 'file' ? [] : from[f.code]
-    else if (f.default !== undefined && f.default !== null) v[f.code] = f.default
+    else if (f.default !== undefined && f.default !== null) {
+      const r = resolveDynamic(f.default, me)
+      v[f.code] = f.type === 'user' ? (Array.isArray(r) ? r : r ? [r] : []) : r
+    }
     else if (f.type === 'table') v[f.code] = [{}]
     else v[f.code] = ['checkbox', 'user', 'file'].includes(f.type) ? [] : ''
   }

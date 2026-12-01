@@ -775,6 +775,11 @@ function WorkflowEditor({ app, fields, settings, update }: { app: AppDef; fields
               <option value="creator">実行者: 作成者</option>
               <option value="anyone">実行者: 編集権限のある人</option>
             </select>
+            <select value={a.comment ?? ''} onChange={(e) => setAction(i, { comment: (e.target.value || null) as ActionDef['comment'] })} title="実行時にコメント（理由）を入力させる">
+              <option value="">コメント: なし</option>
+              <option value="optional">コメント: 任意</option>
+              <option value="required">コメント: 必須（差し戻し向け）</option>
+            </select>
             <button className="icon-btn" onClick={() => setWf({ actions: wf.actions.filter((_, j) => j !== i) })}>✕</button>
           </div>
           <div className="row tight wrap small">

@@ -1,4 +1,25 @@
-import type { AppSettings, Field } from './types'
+import type { AppSettings, Condition, Field, Values, ViewDef } from './types'
+
+export interface TemplateView {
+  name: string
+  kind: ViewDef['kind']
+  config: Partial<ViewDef['config']> & { columns: string[]; filters: Condition[] }
+}
+
+export interface TemplateAutomation {
+  name: string
+  description?: string
+  enabled: boolean
+  trigger: Record<string, unknown> & { type: string }
+  conditions?: Condition[]
+  steps: { type: string; name: string; config: Record<string, unknown> }[]
+}
+
+/** サンプルデータ1件: 登録後に順に実行するプロセスのアクション */
+export interface TemplateSample {
+  values: Values
+  actions?: (string | { id: string; comment: string })[]
+}
 
 export interface Template {
   key: string
@@ -7,6 +28,14 @@ export interface Template {
   description: string
   fields: Field[]
   settings?: Partial<AppSettings>
+  /** カードに表示する特長 */
+  highlights?: string[]
+  /** 作成時に一緒に作るビュー（共有） */
+  views?: TemplateView[]
+  /** 作成時に一緒に作る自動化 */
+  automations?: TemplateAutomation[]
+  /** サンプルデータ（me = 作成者のユーザーID） */
+  samples?: (me: string) => TemplateSample[]
 }
 
 const everyone = [{ type: 'everyone' as const, view: true, add: true, edit: true, delete: true, manage: false }]
@@ -21,20 +50,135 @@ export const TEMPLATES: Template[] = [
   },
   {
     key: 'daily',
-    name: '日報',
+    name: '日報（提出・上長確認つき）',
     icon: '📝',
-    description: '日々の業務内容・所感を記録',
+    description: '作業明細と合計時間、提出 → 上長確認 / 差し戻し、未提出リマインドまで揃った日報',
+    highlights: ['日付・報告者は自動入力', '作業明細から合計時間を自動計算', '提出 → 上長が確認 / 差し戻し', '今日の日報・自分の日報・確認待ち・カレンダー', '平日17:30に提出リマインド'],
     fields: [
-      { code: 'report_date', label: '日付', type: 'date', required: true, width: 'half' },
-      { code: 'author', label: '報告者', type: 'user', required: true, width: 'half' },
-      { code: 'title', label: '件名', type: 'text', required: true },
-      { code: 'hours', label: '作業時間', type: 'number', unit: '時間', width: 'half' },
-      { code: 'category', label: '業務区分', type: 'dropdown', options: ['営業', '開発', '事務', '現場作業', 'その他'], width: 'half' },
-      { code: 'body', label: '業務内容', type: 'textarea', required: true },
-      { code: 'issues', label: '課題・所感', type: 'textarea' },
-      { code: 'photos', label: '写真・添付', type: 'file' },
+      { code: 'sec_basic', label: '基本情報', type: 'section' },
+      { code: 'report_date', label: '日付', type: 'date', required: true, width: 'half', default: '$today' },
+      { code: 'reporter', label: '報告者', type: 'user', required: true, width: 'half', default: '$me' },
+      { code: 'department', label: '部署', type: 'dropdown', options: ['営業部', '工事部', '設計部', '総務部', 'その他'], width: 'half' },
+      { code: 'place', label: '主な現場・訪問先', type: 'text', width: 'half', help: '複数ある場合は代表的なものを1つ' },
+      { code: 'sec_work', label: '本日の作業', type: 'section' },
+      {
+        code: 'items',
+        label: '作業明細',
+        type: 'table',
+        fields: [
+          { code: 'project', label: '案件・現場', type: 'text', required: true },
+          { code: 'task', label: '作業内容', type: 'text' },
+          { code: 'hours', label: '時間', type: 'number', unit: 'h', decimals: 1 },
+        ],
+      },
+      { code: 'total_hours', label: '合計作業時間', type: 'calc', expression: 'items.hours', unit: '時間', decimals: 1, width: 'half' },
+      { code: 'achievements', label: '本日の成果', type: 'textarea', required: true, help: '完了したこと・進んだことを具体的に' },
+      { code: 'tomorrow', label: '明日の予定', type: 'textarea' },
+      { code: 'issues', label: '課題・相談したいこと', type: 'textarea' },
+      { code: 'photos', label: '写真・資料', type: 'file' },
+      { code: 'sec_check', label: '上長確認', type: 'section' },
+      { code: 'approver', label: '確認者（上長）', type: 'user', required: true, width: 'half' },
+      { code: 'checked_at', label: '確認日時', type: 'datetime', width: 'half', help: '確認済みにすると自動で入ります' },
+      { code: 'feedback', label: '上長コメント', type: 'textarea', help: '差し戻すときは理由を書いてください' },
     ],
-    settings: { title_field: 'title' },
+    settings: {
+      title_field: 'report_date',
+      record_access: 'all',
+      workflow: {
+        enabled: true,
+        statuses: [
+          { name: '下書き', assignee: { type: 'creator' } },
+          { name: '確認待ち', assignee: { type: 'field', value: 'approver' } },
+          { name: '差し戻し', assignee: { type: 'creator' } },
+          { name: '確認済み', assignee: { type: 'none' } },
+        ],
+        actions: [
+          { id: 'submit', name: '提出する', from: '下書き', to: '確認待ち', executor: 'assignee' },
+          { id: 'approve', name: '確認済みにする', from: '確認待ち', to: '確認済み', executor: 'assignee' },
+          { id: 'reject', name: '差し戻す', from: '確認待ち', to: '差し戻し', executor: 'assignee', comment: 'required' },
+          { id: 'resubmit', name: '再提出する', from: '差し戻し', to: '確認待ち', executor: 'assignee' },
+        ],
+      },
+    },
+    views: [
+      { name: '今日の日報', kind: 'list', config: { columns: ['reporter', 'department', 'total_hours', '$status', 'achievements'], filters: [{ field: 'report_date', op: 'eq', value: '$today' }], sort: { field: 'reporter', dir: 'asc' } } },
+      { name: '自分の日報', kind: 'card', config: { columns: [], filters: [{ field: 'reporter', op: 'eq', value: '$me' }], sort: { field: 'report_date', dir: 'desc' }, card_fields: ['total_hours', '$status', 'achievements'] } },
+      { name: '確認待ち（自分宛て）', kind: 'list', config: { columns: ['report_date', 'reporter', 'department', 'total_hours', 'achievements'], filters: [{ field: '$assignee', op: 'eq', value: '$me' }, { field: '$status', op: 'eq', value: '確認待ち' }], sort: { field: 'report_date', dir: 'asc' } } },
+      { name: '直近7日', kind: 'list', config: { columns: ['report_date', 'reporter', 'department', 'total_hours', '$status'], filters: [{ field: 'report_date', op: 'gte', value: '$today-6' }], sort: { field: 'report_date', dir: 'desc' } } },
+      { name: 'カレンダー', kind: 'calendar', config: { columns: [], filters: [], date_field: 'report_date' } },
+      { name: '提出状況ボード', kind: 'kanban', config: { columns: [], filters: [{ field: 'report_date', op: 'gte', value: '$today-6' }], group_field: '$status', card_fields: ['reporter', 'total_hours'] } },
+    ],
+    automations: [
+      {
+        name: '日報の提出リマインド（平日17:30）',
+        description: '平日の17:30に、全員へ「本日の日報を提出しましょう」と通知します。',
+        enabled: true,
+        trigger: { type: 'schedule', at: '17:30', days: [1, 2, 3, 4, 5] },
+        steps: [{ type: 'notify', name: '全員に通知', config: { to: ['all'], title: '【日報】本日の日報を提出しましょう', body: '{{today}} の日報がまだの方は、退勤前に提出してください。' } }],
+      },
+      {
+        name: '差し戻されたら本人にコメント',
+        description: '差し戻しになったとき、上長コメントを引用してコメントを残し、作成者に通知します。',
+        enabled: true,
+        trigger: { type: 'record.status', to_status: '差し戻し' },
+        steps: [
+          { type: 'add_comment', name: 'コメントを残す', config: { body: '差し戻されました。上長コメントを確認し、修正して再提出してください。\n\n上長コメント: {{record.feedback}}' } },
+          { type: 'notify', name: '作成者に通知', config: { to: ['creator'], title: '日報が差し戻されました（{{record.report_date}}）', body: '{{record.feedback}}' } },
+        ],
+      },
+      {
+        name: '確認済みになったら確認日時を記録',
+        description: '上長が「確認済みにする」を押した日時を自動で記録します。',
+        enabled: true,
+        trigger: { type: 'record.status', to_status: '確認済み' },
+        steps: [{ type: 'update_record', name: '確認日時を入れる', config: { values: { checked_at: '{{now}}' } } }],
+      },
+      {
+        name: '確認待ちの件数を毎朝通知（平日9:00）',
+        description: '平日の朝9時に、確認待ちの日報の件数を管理者に知らせます。',
+        enabled: true,
+        trigger: { type: 'schedule', at: '09:00', days: [1, 2, 3, 4, 5] },
+        steps: [
+          { type: 'count_records', name: '確認待ちを数える', config: { filters: [{ field: '$status', op: 'eq', value: '確認待ち' }] } },
+          { type: 'notify', name: '管理者に通知', config: { to: ['admins'], title: '【日報】確認待ち {{steps.1.count}} 件', body: '{{today}} 9:00 時点で確認待ちの日報が {{steps.1.count}} 件あります。' } },
+        ],
+      },
+    ],
+    samples: (me) => {
+      const projects = ['A邸 新築工事', 'B社 店舗改装', 'C現場 外構工事', '社内 見積作成', 'D社 打合せ']
+      const tasks = ['墨出し・下地確認', '内装クロス貼り', '資材搬入・段取り', '見積書作成', '施主打合せ', '安全パトロール', '是正工事']
+      const out: TemplateSample[] = []
+      const day = new Date()
+      let n = 0
+      for (let back = 1; out.length < 8 && back < 20; back++) {
+        const d = new Date(day.getFullYear(), day.getMonth(), day.getDate() - back)
+        if (d.getDay() === 0 || d.getDay() === 6) continue
+        const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+        const p1 = projects[n % projects.length]
+        const p2 = projects[(n + 2) % projects.length]
+        out.push({
+          values: {
+            report_date: ymd,
+            reporter: [me],
+            department: n % 3 === 0 ? '営業部' : '工事部',
+            place: p1,
+            items: [
+              { project: p1, task: tasks[n % tasks.length], hours: 4 + (n % 3) * 0.5 },
+              { project: p2, task: tasks[(n + 3) % tasks.length], hours: 3 },
+              { project: '社内', task: '日報作成・翌日段取り', hours: 0.5 },
+            ],
+            achievements: `${p1}の${tasks[n % tasks.length]}を完了。${p2}は予定どおり進捗。`,
+            tomorrow: `${p2}の続き。午後は${projects[(n + 1) % projects.length]}の打合せ。`,
+            issues: n % 4 === 1 ? '資材の納期が2日遅れる見込み。工程調整について相談したいです。' : '',
+            approver: [me],
+            feedback: n === 2 ? '工程表の更新もお願いします。' : '',
+          },
+          actions: n === 0 ? ['submit'] : n === 2 ? ['submit', { id: 'reject', comment: '作業明細の時間が実績と合っていません。C現場の作業時間を確認して再提出してください。' }] : ['submit', 'approve'],
+        })
+        n++
+      }
+      return out
+    },
   },
   {
     key: 'crm',
@@ -89,9 +233,9 @@ export const TEMPLATES: Template[] = [
           { id: 'submit', name: '申請する', from: '未申請', to: '承認待ち', executor: 'assignee' },
           { id: 'approve', name: '承認する', from: '承認待ち', to: '完了', executor: 'assignee', condition: { field: 'amount', op: 'lt', value: 100000 } },
           { id: 'approve_big', name: '承認する（部長へ）', from: '承認待ち', to: '部長承認待ち', executor: 'assignee', condition: { field: 'amount', op: 'gte', value: 100000 } },
-          { id: 'reject', name: '差し戻す', from: '承認待ち', to: '差し戻し', executor: 'assignee' },
+          { id: 'reject', name: '差し戻す', from: '承認待ち', to: '差し戻し', executor: 'assignee', comment: 'required' },
           { id: 'final', name: '最終承認', from: '部長承認待ち', to: '完了', executor: 'assignee' },
-          { id: 'reject2', name: '差し戻す', from: '部長承認待ち', to: '差し戻し', executor: 'assignee' },
+          { id: 'reject2', name: '差し戻す', from: '部長承認待ち', to: '差し戻し', executor: 'assignee', comment: 'required' },
           { id: 'resubmit', name: '再申請する', from: '差し戻し', to: '承認待ち', executor: 'assignee' },
         ],
       },

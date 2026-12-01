@@ -138,6 +138,9 @@ pub struct ActionDef {
     /// assignee | creator | anyone
     #[serde(default = "default_executor")]
     pub executor: String,
+    /// 実行時にコメント（理由）を求める: "required" | "optional"。未設定なら求めない
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 fn default_executor() -> String {

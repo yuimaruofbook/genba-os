@@ -55,6 +55,9 @@ pub struct Trigger {
     /// schedule: 毎日 HH:MM（サーバーのローカル時刻）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
+    /// schedule: 実行する曜日（1=月〜7=日）。空なら毎日
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub days: Vec<u8>,
     /// 実行モード（Home Assistant 方式）: parallel = 毎回すぐ実行（既定） / single = 実行中なら新しい実行をスキップ
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -169,6 +172,9 @@ fn validate(name: &str, trigger: &Trigger, conditions: &[Condition], steps: &[St
     }
     if !matches!(trigger.mode.as_deref(), None | Some("parallel") | Some("single")) {
         return Err("実行モードは parallel / single です".into());
+    }
+    if trigger.days.iter().any(|d| !(1..=7).contains(d)) {
+        return Err("曜日の指定が不正です".into());
     }
     if trigger.kind == "schedule" {
         match (&trigger.every_minutes, &trigger.at) {
@@ -653,10 +659,18 @@ async fn run_step(st: &AppState, ctx: &TenantCtx, app: &AppRow, step: &Step, cx:
             let targets: Vec<String> = cfg["to"].as_array().cloned().unwrap_or_default().iter().filter_map(|x| x.as_str().map(String::from)).collect();
             let rec = cx["record"].clone();
             let (aid, link) = (app.id, record_id.map(|r| json!({"app_id": app.id, "record_id": r})).unwrap_or(json!({"app_id": app.id})));
+            // 「全員」「管理者」は組織のメンバー一覧（コントロールDB）から解決する
+            let mut org_users: Vec<String> = Vec::new();
+            if targets.iter().any(|t| t == "all" || t == "admins") {
+                if let Ok(ms) = crate::routes::org::members_of(st, &tid).await {
+                    let all = targets.iter().any(|t| t == "all");
+                    org_users = ms.into_iter().filter(|m| all || m.role == "owner" || m.role == "admin").map(|m| m.id).collect();
+                }
+            }
             let r = ctx
                 .db
                 .call(move |c| {
-                    let mut users: Vec<String> = Vec::new();
+                    let mut users: Vec<String> = org_users;
                     for t in &targets {
                         if t == "creator" {
                             if let Some(u) = rec["$created_by"].as_str() {
@@ -757,9 +771,21 @@ fn next_run(trig: &Trigger) -> Option<String> {
         now + chrono::Duration::minutes(m as i64)
     } else {
         let t = NaiveTime::parse_from_str(trig.at.as_deref()?, "%H:%M").ok()?;
-        let today = now.date_naive().and_time(t);
-        let cand = Local.from_local_datetime(&today).earliest()?;
-        if cand > now { cand } else { cand + chrono::Duration::days(1) }
+        // 指定時刻以降で、曜日の指定（無ければ毎日）に合う最初の日
+        let mut found = None;
+        for d in 0..8 {
+            let date = now.date_naive() + chrono::Duration::days(d);
+            let wd = chrono::Datelike::weekday(&date).number_from_monday() as u8;
+            if !trig.days.is_empty() && !trig.days.contains(&wd) {
+                continue;
+            }
+            let cand = Local.from_local_datetime(&date.and_time(t)).earliest()?;
+            if cand > now {
+                found = Some(cand);
+                break;
+            }
+        }
+        found?
     };
     Some(next.with_timezone(&chrono::Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }

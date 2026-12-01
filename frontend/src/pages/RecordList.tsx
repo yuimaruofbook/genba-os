@@ -2,12 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, del, errorMessage, get, post, put, qs } from '../api'
 import { cellText, FieldInput, sysCellText } from '../components/fields'
 import { CalendarView, KanbanView } from '../components/BoardViews'
-import { FilterEditor } from '../components/FilterEditor'
+import { FilterEditor, relativeDateLabel } from '../components/FilterEditor'
 import { Icon } from '../components/icons'
 import { Empty, ErrorBox, Modal, Skeleton, SkeletonRows } from '../components/ui'
 import { isTyping } from '../keys'
 import { rememberApp, rememberList } from '../theme'
-import { recordTitle, SYSTEM_FIELDS } from '../format'
+import { recordTitle, statusTone, SYSTEM_FIELDS } from '../format'
 import { confirmDialog, toast } from '../feedback'
 import { navigate } from '../router'
 import { useTenant } from '../session'
@@ -206,25 +206,28 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
       </div>
       {app.description && <p className="muted app-description">{app.description}</p>}
 
+      {/* ビューはタブで切り替える（kintone の一覧切り替えに相当） */}
+      <div className="view-tabs" role="tablist" aria-label="ビュー">
+        {[{ id: null as number | null, name: 'すべて', kind: 'list' as ViewDef['kind'], shared: true }, ...views].map((v) => (
+          <button
+            key={v.id ?? 'all'}
+            role="tab"
+            aria-selected={viewId === v.id}
+            className={'view-tab' + (viewId === v.id ? ' active' : '')}
+            onClick={() => {
+              setViewId(v.id)
+              setSort(null)
+              setPage(0)
+            }}
+          >
+            <Icon name={({ card: 'card', kanban: 'kanban', calendar: 'calendar', list: 'list' } as const)[v.kind]} size={14} />
+            {v.name}
+            {!v.shared && <span className="tag">個人</span>}
+          </button>
+        ))}
+      </div>
+
       <div className="toolbar">
-        <select
-          value={viewId ?? ''}
-          onChange={(e) => {
-            setViewId(e.target.value ? Number(e.target.value) : null)
-            setSort(null)
-            setPage(0)
-          }}
-          aria-label="ビュー"
-        >
-          <option value="">（すべてのレコード）</option>
-          {views.map((v) => (
-            <option key={v.id} value={v.id}>
-              {({ card: '▦ ', kanban: '▥ ', calendar: '▤ ', list: '☰ ' } as const)[v.kind]}
-              {v.name}
-              {v.shared ? '' : '（個人）'}
-            </option>
-          ))}
-        </select>
         <button className="btn small ghost" onClick={() => setViewEditor(view ?? 'new')} title="ビューの作成・編集">
           <Icon name={view ? 'edit' : 'plus'} size={15} /> {view ? 'ビューを編集' : 'ビューを作成'}
         </button>
@@ -375,7 +378,7 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
               <a key={r.id} className="record-card" href={`#/t/${tid}/apps/${aid}/records/${r.id}`}>
                 <div className="record-card-title">
                   {recordTitle(app.fields, app.settings.title_field, r.values, r.id)}
-                  {r.status && <span className="status">{r.status}</span>}
+                  {r.status && <span className={statusTone(app.settings.workflow.statuses, r.status)}>{r.status}</span>}
                 </div>
                 {cf.map((c) => (
                   <div key={c.code} className="record-card-row">
@@ -428,7 +431,7 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
                   <td className="muted">{r.id}</td>
                   {cols.map((c) => (
                     <td key={c.code} className={c.field && (c.field.type === 'number' || c.field.type === 'calc') ? 'num' : ''}>
-                      {c.code === '$status' && r.status ? <span className="status">{r.status}</span> : cell(c, r)}
+                      {c.code === '$status' && r.status ? <span className={statusTone(app.settings.workflow.statuses, r.status)}>{r.status}</span> : cell(c, r)}
                     </td>
                   ))}
                 </tr>
@@ -791,6 +794,7 @@ function describeFilter(app: AppDef, f: Condition, userName: (id: string) => str
   if (f.op === 'empty' || f.op === 'not_empty') return `${label}${OP_LABEL[f.op]}`
   let v = String(f.value ?? '')
   if (v === '$me') v = '自分'
+  else if (v.startsWith('$today')) v = relativeDateLabel(v)
   else if (['$assignee', '$created_by', '$updated_by'].includes(f.field) || app.fields.find((x) => x.code === f.field)?.type === 'user') v = userName(v)
   const op = OP_LABEL[f.op] ?? f.op
   return op.startsWith('を') || op.startsWith('の') ? `${label}「${v}」${op}` : `${label} ${op} ${v}`

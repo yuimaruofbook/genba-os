@@ -2,20 +2,36 @@ import { useCallback, useEffect, useState } from 'react'
 import { del, errorMessage, get, post } from '../api'
 import { FieldValue } from '../components/fields'
 import { initialValues, RecordForm, sections } from '../components/RecordForm'
-import { Avatar, ErrorBox, Loading, Tabs, UserChip, UserPicker } from '../components/ui'
+import { Avatar, ErrorBox, Loading, Modal, Tabs, UserChip, UserPicker } from '../components/ui'
 import { fmtDateTime, fmtRelative, recordTitle } from '../format'
 import { confirmDialog, toast } from '../feedback'
 import { Icon } from '../components/icons'
 import { isTyping } from '../keys'
 import { navigate } from '../router'
 import { listContext, rememberApp } from '../theme'
-import { useTenant } from '../session'
+import { useSession, useTenant } from '../session'
 import type { AppDef, RecordDetail as Detail, Values } from '../types'
+
+/** 前回の内容を引き継ぐときに持ち越さない項目（日付・日時・添付・自動入力のある項目） */
+function carryOver(app: AppDef, values: Values): Values {
+  const out: Values = {}
+  for (const f of app.fields) {
+    // 日付・添付・長文（その日だけの成果や上長コメント）は引き継がない。現場・部署・作業明細など毎回似る項目だけ
+    if (['section', 'calc', 'date', 'datetime', 'file', 'textarea', 'richtext'].includes(f.type)) continue
+    if (typeof f.default === 'string' && f.default.startsWith('$')) continue
+    if (f.code in values) out[f.code] = values[f.code]
+  }
+  return out
+}
 
 export function RecordNew({ aid, copyFrom }: { aid: number; copyFrom?: number }) {
   const { tid } = useTenant()
+  const { me } = useSession()
+  const meId = me?.user.id
   const [app, setApp] = useState<AppDef | null>(null)
   const [init, setInit] = useState<Values | null>(null)
+  const [formKey, setFormKey] = useState(0)
+  const [lastId, setLastId] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
   useEffect(() => {
     ;(async () => {
@@ -23,17 +39,45 @@ export function RecordNew({ aid, copyFrom }: { aid: number; copyFrom?: number })
       let from: Values | undefined
       if (copyFrom) from = (await get<Detail>(`/t/${tid}/apps/${aid}/records/${copyFrom}`)).record.values
       setApp(a)
-      setInit(initialValues(a, from))
+      setInit(initialValues(a, from, meId))
+      // 自分の直近のレコード（「前回の内容から入力」用）
+      if (!copyFrom) {
+        const r = await get(`/t/${tid}/apps/${aid}/records?limit=1&filters=${encodeURIComponent(JSON.stringify([{ field: '$created_by', op: 'eq', value: '$me' }]))}`)
+        setLastId(r.records[0]?.id ?? null)
+      }
     })().catch((e) => setError(errorMessage(e)))
-  }, [tid, aid, copyFrom])
+  }, [tid, aid, copyFrom, meId])
   if (error) return <ErrorBox error={error} />
   if (!app || !init) return <Loading />
+
+  const fillFromLast = async () => {
+    if (!lastId) return
+    try {
+      const prev = (await get<Detail>(`/t/${tid}/apps/${aid}/records/${lastId}`)).record.values
+      setInit({ ...initialValues(app, undefined, meId), ...carryOver(app, prev) })
+      setFormKey((k) => k + 1)
+      toast.success(`前回（#${lastId}）の内容を入れました。日付などは今日の値のままです`)
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
+  }
+
   return (
     <div className="page">
       <div className="breadcrumb">
         <a href={`#/t/${tid}`}>ホーム</a> › <a href={`#/t/${tid}/apps/${aid}`}>{app.name}</a> › 新規レコード
       </div>
-      <h1>{copyFrom ? `レコードを複製（#${copyFrom} から）` : 'レコードを追加'}</h1>
+      <div className="page-head">
+        <h1>
+          <span className="app-icon small">{app.icon || '📄'}</span>
+          {copyFrom ? `レコードを複製（#${copyFrom} から）` : `${app.name}を追加`}
+        </h1>
+        {lastId && (
+          <button className="btn ghost" onClick={fillFromLast} title="自分が前回登録した内容を引き継ぎます（日付・添付は除く）">
+            <Icon name="copy" size={16} /> 前回の内容から入力
+          </button>
+        )}
+      </div>
       {app.fields.length === 0 ? (
         <p>
           フォームにフィールドがありません。{app.perms.manage && <a href={`#/t/${tid}/apps/${aid}/settings`}>フォームを編集する</a>}
@@ -41,6 +85,7 @@ export function RecordNew({ aid, copyFrom }: { aid: number; copyFrom?: number })
       ) : (
         <div className="panel">
           <RecordForm
+            key={formKey}
             app={app}
             initial={init}
             onSaved={(d) => {
@@ -78,6 +123,7 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
   const [editing, setEditing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [reason, setReason] = useState<{ act: Detail['actions'][number]; text: string } | null>(null)
   const [side, setSide] = useState<'comments' | 'history'>('comments')
   const [reloadKey, setReloadKey] = useState(0)
   const [manual, setManual] = useState<{ id: number; name: string; description: string }[]>([])
@@ -148,13 +194,24 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
   const r = d.record
   const title = recordTitle(app.fields, app.settings.title_field, r.values, r.id)
 
-  const runAction = async (id: string) => {
+  const runAction = async (id: string, comment?: string) => {
+    const act = d.actions.find((a) => a.id === id)
+    if (act?.comment && comment === undefined) {
+      setReason({ act, text: '' })
+      return
+    }
     setBusy(true)
     setError(null)
     try {
-      const nd = await post<Detail>(`/t/${tid}/apps/${aid}/records/${rid}/actions`, { action_id: id })
+      const nd = await post<Detail>(`/t/${tid}/apps/${aid}/records/${rid}/actions`, { action_id: id, comment })
+      setReason(null)
       setD(nd)
       setReloadKey((k) => k + 1)
+      // 自動化（差し戻しコメント・確認日時の記入など）は少し遅れて反映されるので、もう一度読み直す
+      setTimeout(() => {
+        setReloadKey((k) => k + 1)
+        get<Detail>(`/t/${tid}/apps/${aid}/records/${rid}`).then(setD).catch(() => {})
+      }, 1500)
       toast.success(`「${nd.record.status}」に進めました`)
     } catch (e) {
       setError(errorMessage(e))
@@ -162,6 +219,38 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
       setBusy(false)
     }
   }
+  const reasonDialog = reason && (
+    <Modal
+      title={reason.act.name}
+      onClose={() => setReason(null)}
+      footer={
+        <>
+          <button className="btn ghost" onClick={() => setReason(null)}>キャンセル</button>
+          <button
+            className="btn primary"
+            disabled={busy || (reason.act.comment === 'required' && !reason.text.trim())}
+            onClick={() => runAction(reason.act.id, reason.text)}
+          >
+            {reason.act.name}
+          </button>
+        </>
+      }
+    >
+      <label className="stack tight">
+        <span>
+          {reason.act.comment === 'required' ? '理由・コメント（必須）' : 'コメント（任意）'}
+          <span className="muted small">　「{reason.act.to}」に進め、コメント欄に残します</span>
+        </span>
+        <textarea
+          autoFocus
+          rows={4}
+          value={reason.text}
+          onChange={(e) => setReason({ ...reason, text: e.target.value })}
+          placeholder={reason.act.comment === 'required' ? '例: 作業時間の合計が勤怠と合っていません。確認して再提出してください。' : ''}
+        />
+      </label>
+    </Modal>
+  )
   const remove = async () => {
     if (!(await confirmDialog({ title: `レコード #${r.id} を削除しますか？`, message: 'コメント・履歴・添付ファイルも削除され、元に戻せません。', confirmLabel: '削除する', danger: true }))) return
     try {
@@ -248,6 +337,7 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
         </div>
       )}
 
+      {reasonDialog}
       <div className="detail-layout">
         <div className="detail-main panel">
           {editing ? (
@@ -287,7 +377,7 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
         </div>
         <aside className="detail-side panel">
           <Tabs<'comments' | 'history'> tabs={[['comments', 'コメント'], ['history', '変更履歴']]} value={side} onChange={setSide} />
-          {side === 'comments' ? <Comments aid={aid} rid={rid} /> : <History
+          {side === 'comments' ? <Comments key={reloadKey} aid={aid} rid={rid} /> : <History
               app={app}
               aid={aid}
               rid={rid}

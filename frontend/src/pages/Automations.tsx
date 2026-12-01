@@ -48,12 +48,21 @@ const EVENT_LABEL: Record<string, string> = {
   test: 'テスト実行',
 }
 
+const WEEK = ['月', '火', '水', '木', '金', '土', '日']
+export function daysLabel(days?: number[]) {
+  if (!days?.length || days.length === 7) return '毎日'
+  const k = [...days].sort().join(',')
+  if (k === '1,2,3,4,5') return '平日'
+  if (k === '6,7') return '土日'
+  return '毎週' + [...days].sort().map((d) => WEEK[d - 1]).join('・')
+}
+
 export function triggerSummary(t: Trigger, app?: AppDef | null) {
   const base = TRIGGERS.find((x) => x.type === t.type)?.label ?? t.type
   if (t.type === 'record.updated' && t.fields?.length)
     return `${t.fields.map((f) => app?.fields.find((x) => x.code === f)?.label ?? f).join('・')} が変わったとき`
   if (t.type === 'record.status' && t.to_status) return `ステータスが「${t.to_status}」になったとき`
-  if (t.type === 'schedule') return t.at ? `毎日 ${t.at}` : `${t.every_minutes} 分ごと`
+  if (t.type === 'schedule') return t.at ? `${daysLabel(t.days)} ${t.at}` : `${t.every_minutes} 分ごと`
   return base
 }
 
@@ -64,11 +73,15 @@ export function StatusBadge({ status }: { status: string | null | undefined }) {
 
 // ============================================================ テンプレート（ブループリント）
 
+const BP_CATS = ['通知・リマインド', 'データ自動入力', '定期実行', '外部連携', 'AI'] as const
+
 interface Blueprint {
   key: string
   name: string
   icon: string
   desc: string
+  /** ギャラリーの見出し */
+  cat: (typeof BP_CATS)[number]
   make: (app: AppDef) => Omit<Automation, 'id' | 'created_by' | 'created_at' | 'updated_at' | 'last_run_at' | 'last_status' | 'run_count' | 'hook_url'>
 }
 
@@ -79,6 +92,7 @@ const textFields = (app: AppDef) => app.fields.filter((f) => ['text', 'textarea'
 export const BLUEPRINTS: Blueprint[] = [
   {
     key: 'chat',
+    cat: '外部連携',
     name: '新しいレコードをチャットに投稿',
     icon: 'send',
     desc: 'Slack / Teams / Discord の Incoming Webhook に送る',
@@ -100,6 +114,7 @@ export const BLUEPRINTS: Blueprint[] = [
   },
   {
     key: 'ai-summary',
+    cat: 'AI',
     name: 'AI で要約してコメント',
     icon: 'sparkles',
     desc: 'ボタン1つでレコードの内容を要約し、コメントに残す',
@@ -118,6 +133,7 @@ export const BLUEPRINTS: Blueprint[] = [
   },
   {
     key: 'ai-classify',
+    cat: 'AI',
     name: 'AI で自動分類',
     icon: 'zap',
     desc: '登録された内容を AI が読み、分類を項目に書き込む',
@@ -143,6 +159,7 @@ export const BLUEPRINTS: Blueprint[] = [
   },
   {
     key: 'done-date',
+    cat: 'データ自動入力',
     name: '完了したら日付を記録',
     icon: 'check',
     desc: 'ステータスが最後の段階になったら日付項目に今日を入れる',
@@ -162,24 +179,26 @@ export const BLUEPRINTS: Blueprint[] = [
   },
   {
     key: 'daily',
+    cat: '定期実行',
     name: '毎朝、未対応件数を通知',
     icon: 'clock',
-    desc: '毎日 9:00 に条件に合う件数を数えて通知',
+    desc: '平日 9:00 に完了していない件数を数えて管理者に通知',
     make: (app) => ({
       app_id: app.id,
       name: '毎朝の未対応件数',
       description: '',
       enabled: false,
-      trigger: { type: 'schedule', at: '09:00' },
+      trigger: { type: 'schedule', at: '09:00', days: [1, 2, 3, 4, 5] },
       conditions: [],
       steps: [
         { type: 'count_records', name: '未対応を数える', config: { filters: app.settings.workflow.enabled ? [{ field: '$status', op: 'ne', value: app.settings.workflow.statuses.at(-1)?.name ?? '' }] : [] } },
-        { type: 'notify', name: '通知する', config: { to: [], title: `【{{app.name}}】未対応 {{steps.1.count}} 件`, body: '{{today}} 9:00 時点' } },
+        { type: 'notify', name: '通知する', config: { to: ['admins'], title: `【{{app.name}}】未対応 {{steps.1.count}} 件`, body: '{{today}} 9:00 時点' } },
       ],
     }),
   },
   {
     key: 'inbound',
+    cat: '外部連携',
     name: '外部フォームからレコード登録',
     icon: 'link',
     desc: 'Google フォーム・問い合わせフォーム等から専用 URL に POST',
@@ -196,6 +215,331 @@ export const BLUEPRINTS: Blueprint[] = [
           name: 'レコードを登録',
           config: { values: Object.fromEntries(app.fields.filter((f) => f.type !== 'section' && f.type !== 'calc').slice(0, 4).map((f) => [f.code, `{{trigger.body.${f.code}}}`])) },
         },
+      ],
+    }),
+  },
+  // ---------------- 通知・リマインド
+  {
+    key: 'notify-new',
+    cat: '通知・リマインド',
+    name: '新しいレコードを管理者に通知',
+    icon: 'bell',
+    desc: '登録されたらすぐ管理者に知らせる（申請・問い合わせの見落とし防止）',
+    make: (app) => ({
+      app_id: app.id,
+      name: '新規登録を管理者に通知',
+      description: '',
+      enabled: true,
+      trigger: { type: 'record.created' },
+      conditions: [],
+      steps: [{ type: 'notify', name: '管理者に通知', config: { to: ['admins'], title: `【{{app.name}}】新しい登録: {{record.${titleField(app)?.code ?? '$id'}}}`, body: '登録日時: {{now}}' } }],
+    }),
+  },
+  {
+    key: 'notify-assignee',
+    cat: '通知・リマインド',
+    name: '自分の番になったら作業者に通知',
+    icon: 'user',
+    desc: 'ステータスが変わったら、次に対応する人（作業者）に知らせる',
+    make: (app) => ({
+      app_id: app.id,
+      name: '作業者に「あなたの番です」と通知',
+      description: '',
+      enabled: true,
+      trigger: { type: 'record.status' },
+      conditions: [],
+      steps: [{ type: 'notify', name: '作業者に通知', config: { to: ['assignees'], title: `【{{app.name}}】「{{record.$status}}」になりました`, body: `{{record.${titleField(app)?.code ?? '$id'}}} の対応をお願いします` } }],
+    }),
+  },
+  {
+    key: 'notify-reject',
+    cat: '通知・リマインド',
+    name: '差し戻されたら作成者に通知',
+    icon: 'message',
+    desc: '差し戻し・却下のステータスになったら、作成者に理由確認を促す',
+    make: (app) => {
+      const st = app.settings.workflow.statuses.find((s) => /差し?戻|却下|否認|NG/.test(s.name))?.name ?? app.settings.workflow.statuses[0]?.name ?? null
+      return {
+        app_id: app.id,
+        name: '差し戻しを作成者に通知',
+        description: '',
+        enabled: true,
+        trigger: { type: 'record.status', to_status: st },
+        conditions: [],
+        steps: [
+          { type: 'notify', name: '作成者に通知', config: { to: ['creator'], title: `【{{app.name}}】差し戻されました`, body: 'コメントを確認して修正・再提出してください' } },
+        ],
+      }
+    },
+  },
+  {
+    key: 'threshold',
+    cat: '通知・リマインド',
+    name: '金額・数値がしきい値を超えたら通知',
+    icon: 'chart',
+    desc: '数値項目が基準値以上の登録・更新を管理者にすぐ知らせる',
+    make: (app) => {
+      const num = app.fields.find((f) => f.type === 'number' || f.type === 'calc')
+      return {
+        app_id: app.id,
+        name: `${num?.label ?? '数値'}が基準値以上なら通知`,
+        description: '',
+        enabled: false,
+        trigger: { type: 'record.created' },
+        conditions: [],
+        steps: [
+          { type: 'filter', name: '基準値以上だけ', config: { conditions: num ? [{ field: num.code, op: 'gte', value: '100000' }] : [] } },
+          { type: 'notify', name: '管理者に通知', config: { to: ['admins'], title: `【{{app.name}}】${num?.label ?? '数値'} {{record.${num?.code ?? '$id'}}} の登録があります`, body: '確認してください' } },
+        ],
+      }
+    },
+  },
+  {
+    key: 'overdue',
+    cat: '通知・リマインド',
+    name: '期限切れを毎朝リマインド',
+    icon: 'clock',
+    desc: '平日 9:00、期限日を過ぎて完了していない件数を全員に知らせる',
+    make: (app) => {
+      const due = app.fields.find((f) => f.type === 'date' && /期限|期日|納期|締切|予定/.test(f.label)) ?? app.fields.find((f) => f.type === 'date')
+      const last = app.settings.workflow.statuses.at(-1)?.name
+      const filters = [
+        ...(due ? [{ field: due.code, op: 'lt', value: '$today' }] : []),
+        ...(app.settings.workflow.enabled && last ? [{ field: '$status', op: 'ne', value: last }] : []),
+      ]
+      return {
+        app_id: app.id,
+        name: '期限切れリマインド',
+        description: '',
+        enabled: false,
+        trigger: { type: 'schedule', at: '09:00', days: [1, 2, 3, 4, 5] },
+        conditions: [],
+        steps: [
+          { type: 'count_records', name: '期限切れを数える', config: { filters } },
+          { type: 'notify', name: '全員に通知', config: { to: ['all'], title: `【{{app.name}}】期限切れ {{steps.1.count}} 件`, body: `${due?.label ?? '期限'}を過ぎた未完了のレコードがあります（{{today}} 時点）` } },
+        ],
+      }
+    },
+  },
+  {
+    key: 'submit-reminder',
+    cat: '通知・リマインド',
+    name: '夕方に提出リマインド（平日）',
+    icon: 'bell',
+    desc: '平日 17:30 に全員へ「今日の分を登録しましょう」と知らせる（日報・作業記録向け）',
+    make: (app) => ({
+      app_id: app.id,
+      name: '提出リマインド',
+      description: '',
+      enabled: false,
+      trigger: { type: 'schedule', at: '17:30', days: [1, 2, 3, 4, 5] },
+      conditions: [],
+      steps: [{ type: 'notify', name: '全員に通知', config: { to: ['all'], title: `【{{app.name}}】本日分の登録をお願いします`, body: '{{today}} の分がまだの方は登録してください' } }],
+    }),
+  },
+  // ---------------- データ自動入力
+  {
+    key: 'auto-ack',
+    cat: 'データ自動入力',
+    name: '受付コメントを自動で残す',
+    icon: 'message',
+    desc: '登録されたら「受け付けました」とコメントし、受付日時を記録に残す',
+    make: (app) => ({
+      app_id: app.id,
+      name: '受付コメント',
+      description: '',
+      enabled: true,
+      trigger: { type: 'record.created' },
+      conditions: [],
+      steps: [{ type: 'add_comment', name: '受付コメント', config: { body: '✅ {{now}} に受け付けました。担当者から連絡します。' } }],
+    }),
+  },
+  {
+    key: 'set-owner',
+    cat: 'データ自動入力',
+    name: '担当者が空なら作成者を入れる',
+    icon: 'users',
+    desc: 'ユーザー項目が未入力のまま登録されたら、登録した人を自動で入れる',
+    make: (app) => {
+      const u = app.fields.find((f) => f.type === 'user')
+      return {
+        app_id: app.id,
+        name: `${u?.label ?? '担当者'}を自動設定`,
+        description: '',
+        enabled: false,
+        trigger: { type: 'record.created' },
+        conditions: [],
+        steps: [
+          { type: 'filter', name: '未入力のときだけ', config: { conditions: u ? [{ field: u.code, op: 'empty', value: '' }] : [] } },
+          { type: 'update_record', name: '作成者を入れる', config: { values: u ? { [u.code]: '{{record.$created_by}}' } : {} } },
+        ],
+      }
+    },
+  },
+  {
+    key: 'copy-on-done',
+    cat: 'データ自動入力',
+    name: '完了したら別アプリに転記',
+    icon: 'copy',
+    desc: '最後のステータスになったら、別のアプリ（台帳・請求など）にレコードを作る',
+    make: (app) => ({
+      app_id: app.id,
+      name: '完了時に転記',
+      description: '',
+      enabled: false,
+      trigger: { type: 'record.status', to_status: app.settings.workflow.statuses.at(-1)?.name ?? null },
+      conditions: [],
+      steps: [
+        {
+          type: 'create_record',
+          name: '転記先に登録',
+          config: { app_id: app.id, values: Object.fromEntries(app.fields.filter((f) => !['section', 'calc', 'file', 'table'].includes(f.type)).slice(0, 4).map((f) => [f.code, `{{record.${f.code}}}`])) },
+        },
+        { type: 'add_comment', name: '転記したことを残す', config: { body: '📄 {{today}} に転記しました（レコード {{steps.1.record_id}}）' } },
+      ],
+    }),
+  },
+  {
+    key: 'stamp-update',
+    cat: 'データ自動入力',
+    name: '項目が変わったら日時を記録',
+    icon: 'history',
+    desc: '指定した項目が更新されたら、日時項目に更新日時を入れる',
+    make: (app) => {
+      const dt = app.fields.find((f) => f.type === 'datetime') ?? app.fields.find((f) => f.type === 'date')
+      const watch = app.fields.find((f) => f.type === 'dropdown' || f.type === 'radio')
+      return {
+        app_id: app.id,
+        name: '変更日時を記録',
+        description: '',
+        enabled: false,
+        trigger: { type: 'record.updated', fields: watch ? [watch.code] : [] },
+        conditions: [],
+        steps: [{ type: 'update_record', name: '日時を入れる', config: { values: dt ? { [dt.code]: dt.type === 'datetime' ? '{{now}}' : '{{today}}' } : {} } }],
+      }
+    },
+  },
+  {
+    key: 'auto-advance',
+    cat: 'データ自動入力',
+    name: '登録したら自動で次のステータスへ',
+    icon: 'zap',
+    desc: '下書きを経ずにすぐ申請・提出状態にする（最初のアクションを自動実行）',
+    make: (app) => ({
+      app_id: app.id,
+      name: '自動で提出',
+      description: '',
+      enabled: false,
+      trigger: { type: 'record.created' },
+      conditions: [],
+      steps: [{ type: 'run_action', name: '最初のアクションを実行', config: { action_id: app.settings.workflow.actions[0]?.id ?? '' } }],
+    }),
+  },
+  // ---------------- 定期実行
+  {
+    key: 'weekly-summary',
+    cat: '定期実行',
+    name: '毎週月曜に先週の件数を報告',
+    icon: 'chart',
+    desc: '月曜 9:00 に直近7日の登録件数を数えて全員に共有',
+    make: (app) => ({
+      app_id: app.id,
+      name: '週次レポート',
+      description: '',
+      enabled: false,
+      trigger: { type: 'schedule', at: '09:00', days: [1] },
+      conditions: [],
+      steps: [
+        { type: 'count_records', name: '直近7日を数える', config: { filters: [{ field: '$created_at', op: 'gte', value: '$today-7' }] } },
+        { type: 'notify', name: '全員に共有', config: { to: ['all'], title: `【{{app.name}}】先週の登録 {{steps.1.count}} 件`, body: '{{today}} 時点の直近7日間の集計です' } },
+      ],
+    }),
+  },
+  {
+    key: 'recurring',
+    cat: '定期実行',
+    name: '毎週決まったレコードを自動作成',
+    icon: 'calendar',
+    desc: '定例点検・定例会議など、毎週同じ曜日にレコードを作って作業を始める',
+    make: (app) => {
+      const d = app.fields.find((f) => f.type === 'date')
+      const t = titleField(app)
+      return {
+        app_id: app.id,
+        name: '定例レコードを作成',
+        description: '',
+        enabled: false,
+        trigger: { type: 'schedule', at: '08:00', days: [1] },
+        conditions: [],
+        steps: [
+          {
+            type: 'create_record',
+            name: 'レコードを作成',
+            config: { app_id: app.id, values: { ...(t && t.type === 'text' ? { [t.code]: '定例（{{today}}）' } : {}), ...(d ? { [d.code]: '{{today}}' } : {}) } },
+          },
+        ],
+      }
+    },
+  },
+  {
+    key: 'month-end',
+    cat: '定期実行',
+    name: '金曜夕方に未完了を担当へ一斉通知',
+    icon: 'inbox',
+    desc: '週末前に、まだ完了していない件数を管理者に知らせて取りこぼしを防ぐ',
+    make: (app) => ({
+      app_id: app.id,
+      name: '週末前の未完了チェック',
+      description: '',
+      enabled: false,
+      trigger: { type: 'schedule', at: '16:00', days: [5] },
+      conditions: [],
+      steps: [
+        { type: 'count_records', name: '未完了を数える', config: { filters: app.settings.workflow.enabled ? [{ field: '$status', op: 'ne', value: app.settings.workflow.statuses.at(-1)?.name ?? '' }] : [] } },
+        { type: 'notify', name: '管理者に通知', config: { to: ['admins'], title: `【{{app.name}}】未完了 {{steps.1.count}} 件`, body: '週明けに持ち越す前に確認してください' } },
+      ],
+    }),
+  },
+  // ---------------- 外部連携
+  {
+    key: 'status-chat',
+    cat: '外部連携',
+    name: 'ステータス変更をチャットに投稿',
+    icon: 'send',
+    desc: '承認・完了などの進捗を Slack / Teams / Google Chat に流す',
+    make: (app) => ({
+      app_id: app.id,
+      name: '進捗をチャットに投稿',
+      description: '',
+      enabled: false,
+      trigger: { type: 'record.status' },
+      conditions: [],
+      steps: [
+        {
+          type: 'http_request',
+          name: 'チャットに投稿',
+          config: { method: 'POST', url: 'https://hooks.slack.com/services/XXXX', body: { text: `【{{app.name}}】{{record.${titleField(app)?.code ?? '$id'}}} が「{{record.$status}}」になりました` } },
+        },
+      ],
+    }),
+  },
+  // ---------------- AI
+  {
+    key: 'ai-reply',
+    cat: 'AI',
+    name: 'AI で返信文の下書きを作成',
+    icon: 'sparkles',
+    desc: '問い合わせ・クレームの内容から、丁寧な返信文案をコメントに残す',
+    make: (app) => ({
+      app_id: app.id,
+      name: 'AI 返信下書き',
+      description: '',
+      enabled: true,
+      trigger: { type: 'manual' },
+      conditions: [],
+      steps: [
+        { type: 'ai', name: '下書きを作る', config: { prompt: `次の内容に対するビジネスメールの返信文を、丁寧な日本語で200字程度で書いてください。\n${textFields(app).map((f) => `${f.label}: {{record.${f.code}}}`).join('\n')}` } },
+        { type: 'add_comment', name: 'コメントに残す', config: { body: '🤖 返信文の下書き\n{{steps.1.text}}' } },
       ],
     }),
   },
@@ -325,14 +669,21 @@ function NewAutomationModal({ onClose, defaultApp }: { onClose: () => void; defa
             <b>空の自動化</b>
             <span className="muted small">トリガーとステップを自分で組み立てる</span>
           </button>
-          {BLUEPRINTS.map((b) => (
-            <button key={b.key} className="bp-card" onClick={() => go(b.key)}>
-              <Icon name={b.icon} />
-              <b>{b.name}</b>
-              <span className="muted small">{b.desc}</span>
-            </button>
-          ))}
         </div>
+        {BP_CATS.map((cat) => (
+          <div key={cat} className="stack tight">
+            <div className="bp-cat">{cat}</div>
+            <div className="bp-grid">
+              {BLUEPRINTS.filter((b) => b.cat === cat).map((b) => (
+                <button key={b.key} className="bp-card" onClick={() => go(b.key)}>
+                  <Icon name={b.icon} />
+                  <b>{b.name}</b>
+                  <span className="muted small">{b.desc}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ))}
       </div>
     </Modal>
   )
@@ -719,9 +1070,24 @@ function TriggerOptions({ app, trigger, onChange, hookUrl }: { app: AppDef; trig
     return (
       <div className="sub-panel row wrap">
         <label className="check">
-          <input type="radio" checked={!!trigger.at} onChange={() => onChange({ type: 'schedule', at: '09:00' })} /> 毎日
+          <input type="radio" checked={!!trigger.at} onChange={() => onChange({ type: 'schedule', at: '09:00' })} /> 時刻を指定
         </label>
-        {trigger.at && <input type="time" value={trigger.at} onChange={(e) => onChange({ type: 'schedule', at: e.target.value })} />}
+        {trigger.at && <input type="time" value={trigger.at} onChange={(e) => onChange({ ...trigger, at: e.target.value })} />}
+        {trigger.at && (
+          <span className="day-picker" role="group" aria-label="曜日">
+            {WEEK.map((w, i) => {
+              const d = i + 1
+              const on = trigger.days?.includes(d)
+              return (
+                <button key={d} type="button" className={on ? 'selected' : ''} aria-pressed={!!on} onClick={() => onChange({ ...trigger, days: on ? trigger.days!.filter((x) => x !== d) : [...(trigger.days ?? []), d].sort() })}>
+                  {w}
+                </button>
+              )
+            })}
+            <button type="button" className="link-btn small" onClick={() => onChange({ ...trigger, days: [1, 2, 3, 4, 5] })}>平日のみ</button>
+            <span className="muted small">{daysLabel(trigger.days)}</span>
+          </span>
+        )}
         <label className="check">
           <input type="radio" checked={!trigger.at} onChange={() => onChange({ type: 'schedule', every_minutes: 60 })} /> 一定間隔
         </label>
@@ -879,6 +1245,12 @@ function StepConfig({ step, app, recordBased, aiEnabled, onChange }: { step: Ste
       return (
         <div className="stack tight">
           <div className="row wrap">
+            <label className="check small">
+              <input type="checkbox" checked={to.includes('all')} onChange={() => toggle('all')} /> メンバー全員
+            </label>
+            <label className="check small">
+              <input type="checkbox" checked={to.includes('admins')} onChange={() => toggle('admins')} /> 管理者
+            </label>
             {recordBased && (
               <>
                 <label className="check small">

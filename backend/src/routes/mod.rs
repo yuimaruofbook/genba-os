@@ -2,7 +2,7 @@ pub mod account;
 pub mod apps;
 mod csv_io;
 mod files;
-mod org;
+pub mod org;
 pub mod records;
 pub mod views;
 

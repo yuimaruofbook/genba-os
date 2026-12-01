@@ -173,10 +173,25 @@ pub fn target(app: &AppRow, code: &str) -> AppResult<(String, Kind)> {
     })
 }
 
-fn sqlv(kind: Kind, v: &Value, me: &str) -> AppResult<Sql> {
-    if v.as_str() == Some("$me") {
-        return Ok(Sql::Text(me.into()));
+/// 動的な値を実際の値にする: "$today" / "$today-7" / "$today+1"（日付）, "$now"（日時）, "$me"（ログインユーザー）
+pub fn resolve_dynamic(v: &Value, me: &str) -> Value {
+    let Some(s) = v.as_str() else { return v.clone() };
+    if s == "$me" {
+        return Value::String(me.into());
     }
+    if s == "$now" {
+        return Value::String(chrono::Local::now().format("%Y-%m-%dT%H:%M").to_string());
+    }
+    if let Some(rest) = s.strip_prefix("$today") {
+        let offset: i64 = if rest.is_empty() { 0 } else { rest.trim().parse().unwrap_or(0) };
+        let d = chrono::Local::now().date_naive() + chrono::Duration::days(offset);
+        return Value::String(d.format("%Y-%m-%d").to_string());
+    }
+    v.clone()
+}
+
+fn sqlv(kind: Kind, v: &Value, me: &str) -> AppResult<Sql> {
+    let v = &resolve_dynamic(v, me);
     match kind {
         Kind::Num => {
             let n = v
@@ -639,7 +654,7 @@ pub fn prepare_values(
             Some(v) => Some(v.clone()),
             None => match existing {
                 Some(r) => r.data.get(&f.code).cloned(),
-                None => f.default.clone(),
+                None => f.default.as_ref().map(|d| resolve_dynamic(d, &sc.actor.uid)),
             },
         };
         match normalize_one(f, raw.as_ref()) {
@@ -1028,7 +1043,7 @@ fn detail_json(app: &AppRow, perms: &AppPerms, rec: &RecordRow, actor: &Actor) -
             .actions
             .iter()
             .filter(|a| can_execute(app, a, rec, actor, perms))
-            .map(|a| json!({"id": a.id, "name": a.name, "to": a.to}))
+            .map(|a| json!({"id": a.id, "name": a.name, "to": a.to, "comment": a.comment}))
             .collect()
     } else {
         vec![]
@@ -1309,6 +1324,9 @@ pub async fn bulk_delete(
 #[derive(Deserialize)]
 pub struct ActionReq {
     action_id: String,
+    /// 差し戻し理由など。レコードのコメントとして残す
+    #[serde(default)]
+    comment: Option<String>,
 }
 
 pub async fn run_action(
@@ -1333,6 +1351,13 @@ pub async fn run_action(
             if !can_execute(&app, act, &rec, &actor, &perms) {
                 return Err(AppError::Forbidden("このアクションを実行する権限がないか、条件を満たしていません".into()));
             }
+            let comment = r.comment.as_deref().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+            if act.comment.as_deref() == Some("required") && comment.is_none() && !via {
+                return Err(bad(&format!("「{}」の理由・コメントを入力してください", act.name)));
+            }
+            if comment.as_ref().is_some_and(|x| x.chars().count() > 10_000) {
+                return Err(bad("コメントは10000文字以内で入力してください"));
+            }
             let to = wf.status(&act.to).ok_or_else(|| bad("遷移先ステータスが存在しません"))?;
             let assignees = compute_assignees(c, &tid, &to.assignee, &rec.data, &rec.created_by)?;
             let tx = c.transaction()?;
@@ -1350,6 +1375,12 @@ pub async fn run_action(
                 automation::record_event(&tx, &tid, &app, "record.status", rid, &json!({"action": act.name, "from": act.from, "to": act.to}), via)?;
             }
             add_history(&tx, &tid, aid, rid, &actor.uid, "status", json!({"action": act.name, "from": act.from, "to": act.to}))?;
+            if let Some(body) = &comment {
+                tx.execute(
+                    "INSERT INTO comments (tenant_id, app_id, record_id, user_id, body, mentions, created_at) VALUES (?1, ?2, ?3, ?4, ?5, '[]', ?6)",
+                    params![tid, aid, rid, actor.uid, format!("【{}】{}", act.name, body), ts],
+                )?;
+            }
             notify(
                 &tx,
                 &tid,
