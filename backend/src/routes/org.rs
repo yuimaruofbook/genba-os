@@ -55,7 +55,8 @@ pub async fn tenant_info(State(st): State<AppState>, ctx: TenantCtx) -> AppResul
         .control
         .read(move |c| Ok(c.query_row("SELECT name FROM tenants WHERE id = ?1", [&tid], |r| r.get(0))?))
         .await?;
-    Ok(Json(json!({"id": ctx.tid, "name": name, "role": ctx.role, "groups": ctx.groups})))
+    let ai = crate::ai::load_settings(&ctx.db, &ctx.tid).await?;
+    Ok(Json(json!({"id": ctx.tid, "name": name, "role": ctx.role, "groups": ctx.groups, "ai_enabled": ai.enabled && !ai.model.is_empty()})))
 }
 
 #[derive(Deserialize)]

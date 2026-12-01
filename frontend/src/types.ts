@@ -185,3 +185,68 @@ export interface FileRef {
   size: number
   mime?: string
 }
+
+// ---------- 自動化 ----------
+export interface Trigger {
+  type: string
+  fields?: string[]
+  to_status?: string | null
+  every_minutes?: number | null
+  at?: string | null
+}
+
+export interface Step {
+  type: string
+  name: string
+  config: any
+  continue_on_error?: boolean
+}
+
+export interface Automation {
+  id: number
+  app_id: number
+  name: string
+  description: string
+  enabled: boolean
+  trigger: Trigger
+  conditions: Condition[]
+  steps: Step[]
+  created_by: string
+  created_at: string
+  updated_at: string
+  last_run_at: string | null
+  last_status: string | null
+  run_count: number
+  hook_url: string | null
+  app_name?: string
+  app_icon?: string
+  can_manage?: boolean
+  can_run?: boolean
+  success_24h?: number
+  failed_24h?: number
+}
+
+export interface StepLog {
+  index: number
+  type: string
+  name: string
+  status: 'success' | 'failed' | 'skipped'
+  output?: any
+  error?: string
+  ms: number
+}
+
+export interface RunLog {
+  id: number
+  automation_id: number
+  automation_name?: string | null
+  app_id: number | null
+  record_id: number | null
+  event: string
+  status: 'running' | 'success' | 'failed' | 'skipped'
+  started_at: string
+  finished_at: string | null
+  duration_ms: number | null
+  error: string | null
+  steps?: StepLog[]
+}

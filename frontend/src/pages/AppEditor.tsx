@@ -6,11 +6,13 @@ import { ErrorBox, Loading, Tabs } from '../components/ui'
 import { FIELD_TYPE_ICONS, FIELD_TYPE_LABELS } from '../format'
 import { toast } from '../feedback'
 import { navigate } from '../router'
+import { BLUEPRINTS, StatusBadge, TRIGGERS, triggerSummary } from './Automations'
+import { Icon } from '../components/icons'
 import { useTenant } from '../session'
-import type { ActionDef, AppDef, AppSettings, AppSummary, Field, FieldType, PermEntry, StatusDef, Webhook } from '../types'
+import type { ActionDef, AppDef, AppSettings, AppSummary, Automation, Field, FieldType, PermEntry, StatusDef, Webhook } from '../types'
 
 type Draft = Pick<AppDef, 'name' | 'description' | 'icon' | 'published' | 'fields' | 'settings'>
-type Tab = 'form' | 'general' | 'access' | 'workflow' | 'webhook'
+type Tab = 'form' | 'general' | 'access' | 'workflow' | 'automation' | 'webhook'
 
 const PALETTE: FieldType[] = ['text', 'textarea', 'number', 'calc', 'date', 'datetime', 'radio', 'checkbox', 'dropdown', 'user', 'file', 'lookup', 'table', 'section']
 const ICONS = ['📄', '📝', '🏢', '💴', '📊', '📮', '📦', '🛠️', '🚚', '📅', '👥', '✅', '🏗️', '🧾', '🔧', '📈']
@@ -122,7 +124,7 @@ export function AppEditor({ aid }: { aid: number }) {
       </div>
       <ErrorBox error={error} />
       <Tabs<Tab>
-        tabs={[['form', 'フォーム'], ['general', '一般設定'], ['access', 'アクセス権'], ['workflow', 'プロセス管理'], ['webhook', 'Webhook']]}
+        tabs={[['form', 'フォーム'], ['general', '一般設定'], ['access', 'アクセス権'], ['workflow', 'プロセス管理'], ['automation', '自動化'], ['webhook', 'Webhook']]}
         value={tab}
         onChange={setTab}
       />
@@ -130,6 +132,7 @@ export function AppEditor({ aid }: { aid: number }) {
       {tab === 'general' && <General app={app} draft={draft} update={update} updateSettings={updateSettings} />}
       {tab === 'access' && <Access settings={draft.settings} update={updateSettings} />}
       {tab === 'workflow' && <WorkflowEditor app={app} fields={draft.fields} settings={draft.settings} update={updateSettings} />}
+      {tab === 'automation' && <AppAutomations app={app} />}
       {tab === 'webhook' && <WebhookEditor app={app} settings={draft.settings} update={updateSettings} dirty={dirty} />}
     </div>
   )
@@ -1026,6 +1029,62 @@ function TableColumns({ field: f, allFields, onChange }: { field: Field; allFiel
       <span className="help">
         親フォームの計算フィールドから <code>{f.code}.列コード</code> で列の合計を参照できます（例: <code>{f.code}.{cols.find((c) => c.type === 'calc' || c.type === 'number')?.code ?? 'subtotal'} * 1.1</code>）
       </span>
+    </div>
+  )
+}
+
+// ============================================================
+// 自動化（このアプリ）
+// ============================================================
+
+function AppAutomations({ app }: { app: AppDef }) {
+  const { tid } = useTenant()
+  const [list, setList] = useState<Automation[] | null>(null)
+  useEffect(() => {
+    get(`/t/${tid}/automations?app_id=${app.id}`)
+      .then((r) => setList(r.automations))
+      .catch(() => setList([]))
+  }, [tid, app.id])
+  return (
+    <div className="settings-body stack">
+      <p className="muted small">このアプリのレコードが追加・更新されたとき、ステータスが変わったとき、決まった時刻などに、自動で処理を実行します。</p>
+      {list === null ? null : list.length === 0 ? (
+        <p className="muted">このアプリの自動化はまだありません。</p>
+      ) : (
+        <div className="auto-list">
+          {list.map((a) => (
+            <a key={a.id} className={'auto-card' + (a.enabled ? '' : ' off')} href={`#/t/${tid}/automations/${a.id}`}>
+              <span className="auto-main">
+                <span className="auto-icon">
+                  <Icon name={TRIGGERS.find((t) => t.type === a.trigger.type)?.icon ?? 'zap'} />
+                </span>
+                <span className="grow">
+                  <b>{a.name}</b>
+                  <span className="muted small block">
+                    {triggerSummary(a.trigger, app)} → {a.steps.length}ステップ{a.enabled ? '' : '（停止中）'}
+                  </span>
+                </span>
+              </span>
+              <StatusBadge status={a.last_status} />
+            </a>
+          ))}
+        </div>
+      )}
+      <div className="label-like">テンプレートから追加</div>
+      <div className="bp-grid">
+        <a className="bp-card blank" href={`#/t/${tid}/automations/new?app=${app.id}&bp=`}>
+          <Icon name="plus" />
+          <b>空の自動化</b>
+          <span className="muted small">トリガーとステップを自分で組み立てる</span>
+        </a>
+        {BLUEPRINTS.map((b) => (
+          <a key={b.key} className="bp-card" href={`#/t/${tid}/automations/new?app=${app.id}&bp=${b.key}`}>
+            <Icon name={b.icon} />
+            <b>{b.name}</b>
+            <span className="muted small">{b.desc}</span>
+          </a>
+        ))}
+      </div>
     </div>
   )
 }

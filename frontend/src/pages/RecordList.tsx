@@ -51,7 +51,9 @@ async function readCsvText(file: File): Promise<string> {
 }
 
 export function RecordList({ aid, query }: { aid: number; query: URLSearchParams }) {
-  const { tid, userName } = useTenant()
+  const { tid, userName, aiEnabled } = useTenant()
+  const [aiQ, setAiQ] = useState('')
+  const [aiBusy, setAiBusy] = useState(false)
   const [app, setApp] = useState<AppDef | null>(null)
   const [views, setViews] = useState<ViewDef[]>([])
   const [viewId, setViewId] = useState<number | null>(query.get('view') ? Number(query.get('view')) : null)
@@ -71,7 +73,7 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
   const [size, setSize] = useState(20)
   const [data, setData] = useState<{ records: RecordData[]; total: number; perms: Perms } | null>(null)
   const [selected, setSelected] = useState<Set<number>>(new Set())
-  const [panel, setPanel] = useState<'none' | 'filter' | 'agg'>('none')
+  const [panel, setPanel] = useState<'none' | 'filter' | 'agg' | 'ai'>('none')
   const [viewEditor, setViewEditor] = useState<ViewDef | 'new' | null>(null)
   const [bulkOpen, setBulkOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -243,6 +245,16 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
         <button className={'btn small ' + (panel === 'agg' ? 'active' : 'ghost')} onClick={() => setPanel(panel === 'agg' ? 'none' : 'agg')}>
           <Icon name="chart" size={15} /> 集計
         </button>
+        {aiEnabled && (
+          <button className={'btn small ' + (panel === 'ai' ? 'active' : 'ghost')} onClick={() => setPanel(panel === 'ai' ? 'none' : 'ai')} title="自然な文章で絞り込み条件を作る">
+            <Icon name="sparkles" size={15} /> AI に聞く
+          </button>
+        )}
+        {app.perms.manage && (
+          <a className="btn small ghost" href={`#/t/${tid}/automations?app=${aid}`} title="このアプリの自動化">
+            <Icon name="zap" size={15} /> 自動化
+          </a>
+        )}
         <div className="spacer" />
         <a className="btn small ghost" href={exportUrl} title="表示中の条件で CSV を出力">
           <Icon name="download" size={15} /> CSV出力
@@ -254,6 +266,37 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
           </label>
         )}
       </div>
+
+      {panel === 'ai' && (
+        <form
+          className="panel ai-ask"
+          onSubmit={async (e) => {
+            e.preventDefault()
+            if (!aiQ.trim()) return
+            setAiBusy(true)
+            try {
+              const r = await post(`/t/${tid}/apps/${aid}/ai/query`, { question: aiQ })
+              setFilters(r.filters ?? [])
+              setDraftFilters(r.filters ?? [])
+              setQ(r.q ?? '')
+              setQInput(r.q ?? '')
+              setSort(r.sort?.field ? r.sort : null)
+              setPage(0)
+              toast.success(`条件を ${(r.filters ?? []).length} 件設定しました`)
+            } catch (err) {
+              toast.error(errorMessage(err))
+            } finally {
+              setAiBusy(false)
+            }
+          }}
+        >
+          <Icon name="sparkles" />
+          <input className="grow" value={aiQ} onChange={(e) => setAiQ(e.target.value)} placeholder="例: 今月作成されて、まだ完了していない高額のもの" autoFocus />
+          <button className="btn primary small" disabled={aiBusy || !aiQ.trim()}>
+            {aiBusy ? '考え中…' : '条件にする'}
+          </button>
+        </form>
+      )}
 
       {(filters.length > 0 || q) && (
         <div className="chip-row">

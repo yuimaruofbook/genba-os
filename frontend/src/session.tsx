@@ -62,6 +62,9 @@ interface TenantCtx {
   /** サイドバー等で使うアプリ一覧 */
   apps: AppSummary[] | null
   reloadApps: () => Promise<void>
+  /** AI 連携が使えるか（管理 → AI 設定） */
+  aiEnabled: boolean
+  reloadTenant: () => Promise<void>
 }
 
 const TCtx = createContext<TenantCtx>(null as unknown as TenantCtx)
@@ -84,6 +87,18 @@ export function TenantProvider({ tid, children }: { tid: string; children: React
   useEffect(() => {
     reloadApps()
   }, [reloadApps])
+
+  const [aiEnabled, setAiEnabled] = useState(false)
+  const reloadTenant = useCallback(async () => {
+    try {
+      setAiEnabled(!!(await get(`/t/${tid}`)).ai_enabled)
+    } catch {
+      setAiEnabled(false)
+    }
+  }, [tid])
+  useEffect(() => {
+    reloadTenant()
+  }, [reloadTenant])
 
   const reload = useCallback(async () => {
     const [m, g] = await Promise.all([get(`/t/${tid}/members`), get(`/t/${tid}/groups`)])
@@ -119,8 +134,10 @@ export function TenantProvider({ tid, children }: { tid: string; children: React
       refreshUnread,
       apps,
       reloadApps,
+      aiEnabled,
+      reloadTenant,
     }
-  }, [tid, role, members, groups, reload, unread, refreshUnread, apps, reloadApps])
+  }, [tid, role, members, groups, reload, unread, refreshUnread, apps, reloadApps, aiEnabled, reloadTenant])
 
   return <TCtx.Provider value={value}>{children}</TCtx.Provider>
 }

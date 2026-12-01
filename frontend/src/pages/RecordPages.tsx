@@ -80,6 +80,28 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
   const [busy, setBusy] = useState(false)
   const [side, setSide] = useState<'comments' | 'history'>('comments')
   const [reloadKey, setReloadKey] = useState(0)
+  const [manual, setManual] = useState<{ id: number; name: string; description: string }[]>([])
+  const [running, setRunning] = useState<number | null>(null)
+  useEffect(() => {
+    get(`/t/${tid}/apps/${aid}/manual-automations`)
+      .then((r) => setManual(r.automations))
+      .catch(() => setManual([]))
+  }, [tid, aid])
+  const runManual = async (a: { id: number; name: string }) => {
+    setRunning(a.id)
+    try {
+      const r = await post(`/t/${tid}/automations/${a.id}/run`, { record_id: rid })
+      if (r.status === 'success') toast.success(`「${a.name}」を実行しました`)
+      else if (r.status === 'skipped') toast.info(r.error ?? '条件に合わないため実行しませんでした')
+      else toast.error(`「${a.name}」が失敗しました: ${r.error ?? ''}`)
+      await load()
+      setReloadKey((k) => k + 1)
+    } catch (e) {
+      toast.error(errorMessage(e))
+    } finally {
+      setRunning(null)
+    }
+  }
 
   const load = useCallback(async () => {
     const [a, r] = await Promise.all([get<AppDef>(`/t/${tid}/apps/${aid}`), get<Detail>(`/t/${tid}/apps/${aid}/records/${rid}`)])
@@ -179,6 +201,11 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
         </h1>
         {!editing && (
           <div className="row wrap">
+            {manual.map((a) => (
+              <button key={a.id} className="btn auto-btn" onClick={() => runManual(a)} disabled={running !== null} title={a.description || '自動化を実行'}>
+                <Icon name="zap" size={15} /> {running === a.id ? '実行中…' : a.name}
+              </button>
+            ))}
             {d.perms.edit && (
               <button className="btn primary" onClick={() => setEditing(true)} title="ショートカット: E">
                 <Icon name="edit" size={16} /> 編集

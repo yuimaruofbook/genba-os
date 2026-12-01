@@ -4,7 +4,10 @@ import { Icon } from './components/icons'
 import { Loading, Modal } from './components/ui'
 import { ConfirmHost, ToastHost } from './feedback'
 import { isTyping } from './keys'
+import { Admin } from './pages/Admin'
 import { AppEditor } from './pages/AppEditor'
+import { AutomationEditor, AutomationList } from './pages/Automations'
+import { Developer } from './pages/Developer'
 import { AppNew } from './pages/AppNew'
 import { ForgotPassword, Login, ResetPassword, Signup } from './pages/Auth'
 import { Home } from './pages/Home'
@@ -74,6 +77,11 @@ function TenantRoutes({ sub, query }: { sub: string; query: URLSearchParams }) {
   if (sub === '/org') return <Org />
   if (sub === '/notifications') return <Notifications />
   if (sub === '/account') return <Account />
+  if (sub === '/automations') return <AutomationList key={query.toString()} query={query} />
+  if (sub === '/automations/new') return <AutomationEditor key={'new' + query.toString()} id={null} query={query} />
+  if ((m = match('/automations/:id', sub))) return <AutomationEditor key={m.id} id={Number(m.id)} query={query} />
+  if (sub === '/admin') return <Admin query={query} />
+  if (sub === '/developer') return <Developer />
   if ((m = match('/apps/:aid', sub))) return <RecordList key={m.aid + query.toString()} aid={Number(m.aid)} query={query} />
   if ((m = match('/apps/:aid/settings', sub))) return <AppEditor key={m.aid} aid={Number(m.aid)} />
   if ((m = match('/apps/:aid/records/new', sub)))
@@ -85,7 +93,7 @@ function TenantRoutes({ sub, query }: { sub: string; query: URLSearchParams }) {
 
 function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
   const { me, setMe, noLogin } = useSession()
-  const { tid, unread, apps } = useTenant()
+  const { tid, unread, apps, isAdmin } = useTenant()
   const [drawer, setDrawer] = useState(false)
   const [palette, setPalette] = useState(false)
   const [help, setHelp] = useState(false)
@@ -136,9 +144,20 @@ function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
         <Icon name="bell" /> 通知
         {unread > 0 && <span className="count">{unread > 99 ? '99+' : unread}</span>}
       </a>
+      <a href={`#/t/${tid}/automations`} className={'side-link' + (sub.startsWith('/automations') ? ' active' : '')}>
+        <Icon name="zap" /> 自動化
+      </a>
+      <a href={`#/t/${tid}/developer`} className={'side-link' + (sub === '/developer' ? ' active' : '')}>
+        <Icon name="link" /> API・連携
+      </a>
       <a href={`#/t/${tid}/org`} className={'side-link' + (sub === '/org' ? ' active' : '')}>
         <Icon name="users" /> 組織・メンバー
       </a>
+      {isAdmin && (
+        <a href={`#/t/${tid}/admin`} className={'side-link' + (sub === '/admin' ? ' active' : '')}>
+          <Icon name="settings" /> 管理コンソール
+        </a>
+      )}
       <div className="side-section">
         <span>アプリ</span>
         <a href={`#/t/${tid}/apps/new`} className="icon-btn" title="アプリを作成" aria-label="アプリを作成">
@@ -275,6 +294,9 @@ function CommandPalette({ onClose, onTheme, onHelp, activeApp }: { onClose: () =
       { id: 'home', label: 'ホーム', icon: <Icon name="home" />, run: go(`/t/${tid}`) },
       { id: 'notif', label: '通知', icon: <Icon name="bell" />, run: go(`/t/${tid}/notifications`) },
       { id: 'org', label: '組織・メンバー', icon: <Icon name="users" />, run: go(`/t/${tid}/org`) },
+      { id: 'automations', label: '自動化', icon: <Icon name="zap" />, run: go(`/t/${tid}/automations`) },
+      { id: 'developer', label: 'API・連携（MCP / REST）', icon: <Icon name="link" />, run: go(`/t/${tid}/developer`) },
+      { id: 'admin', label: '管理コンソール', icon: <Icon name="settings" />, run: go(`/t/${tid}/admin`) },
       { id: 'account', label: 'アカウント設定', icon: <Icon name="user" />, run: go(`/t/${tid}/account`) },
       { id: 'new-app', label: 'アプリを作成', icon: <Icon name="sparkles" />, run: go(`/t/${tid}/apps/new`) },
       { id: 'theme', label: 'テーマを切り替え（自動 / ライト / ダーク）', icon: <Icon name="moon" />, run: onTheme },

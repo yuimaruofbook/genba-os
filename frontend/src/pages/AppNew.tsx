@@ -1,17 +1,41 @@
 import { useState } from 'react'
 import { errorMessage, post } from '../api'
+import { Icon } from '../components/icons'
 import { ErrorBox } from '../components/ui'
 import { toast } from '../feedback'
+import { FIELD_TYPE_LABELS } from '../format'
 import { navigate } from '../router'
 import { useTenant } from '../session'
-import { TEMPLATES } from '../templates'
+import { TEMPLATES, type Template } from '../templates'
+
+const AI_EXAMPLES = ['建設現場の安全パトロール記録', '社用車の予約と走行記録', '備品の貸出管理（返却期限あり）', '採用候補者の選考管理']
 
 export function AppNew() {
-  const { tid, reloadApps } = useTenant()
-  const [sel, setSel] = useState(TEMPLATES[0])
+  const { tid, reloadApps, aiEnabled, isAdmin } = useTenant()
+  const [sel, setSel] = useState<Template>(TEMPLATES[0])
   const [name, setName] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [desc, setDesc] = useState('')
+  const [aiBusy, setAiBusy] = useState(false)
+  const [aiTpl, setAiTpl] = useState<Template | null>(null)
+
+  const generate = async () => {
+    setAiBusy(true)
+    setError(null)
+    try {
+      const r = await post(`/t/${tid}/ai/generate-app`, { description: desc })
+      const t: Template = { key: 'ai', name: r.name ?? 'AI が設計したアプリ', icon: r.icon ?? '🤖', description: r.description ?? desc, fields: r.fields ?? [] }
+      setAiTpl(t)
+      setSel(t)
+      setName(t.name)
+      toast.success(`AI が ${t.fields.length} 項目のフォームを設計しました`)
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setAiBusy(false)
+    }
+  }
 
   const create = async () => {
     setBusy(true)
@@ -47,8 +71,59 @@ export function AppNew() {
         <a href={`#/t/${tid}`}>ホーム</a> › アプリを作成
       </div>
       <h1>アプリを作成</h1>
-      <p className="muted">テンプレートを選ぶと数秒で使い始められます。あとからフォームや設定を自由に変更できます。</p>
+      <p className="muted">AI に説明するか、テンプレートを選ぶと数秒で使い始められます。あとからフォームや設定を自由に変更できます。</p>
       <ErrorBox error={error} />
+
+      <section className={'panel ai-create' + (aiEnabled ? '' : ' disabled')}>
+        <div className="row">
+          <Icon name="sparkles" />
+          <b className="grow">AI に作ってもらう</b>
+          {!aiEnabled && (isAdmin ? <a href={`#/t/${tid}/admin?tab=ai`} className="small">AI を設定する</a> : <span className="muted small">管理者が AI を設定すると使えます</span>)}
+        </div>
+        <textarea
+          rows={2}
+          value={desc}
+          onChange={(e) => setDesc(e.target.value)}
+          placeholder="どんな業務を管理したいかを書いてください（例: 現場ごとの日々の作業時間と使った資材を記録したい）"
+          disabled={!aiEnabled}
+          maxLength={2000}
+        />
+        <div className="row wrap">
+          {AI_EXAMPLES.map((x) => (
+            <button key={x} className="chip-btn" onClick={() => setDesc(x)} disabled={!aiEnabled}>
+              {x}
+            </button>
+          ))}
+          <div className="spacer" />
+          <button className="btn primary" onClick={generate} disabled={!aiEnabled || aiBusy || !desc.trim()}>
+            <Icon name="sparkles" size={15} /> {aiBusy ? 'AI が設計中…' : 'フォームを設計'}
+          </button>
+        </div>
+        {aiBusy && <p className="muted small">AI がフォームを考えています。ローカルの大きなモデルでは1〜2分かかることがあります。</p>}
+        {aiTpl && sel.key === 'ai' && (
+          <div className="ai-preview">
+            <div className="row">
+              <span className="app-icon small">{aiTpl.icon}</span>
+              <b className="grow">{aiTpl.name}</b>
+              <span className="muted small">{aiTpl.fields.length}項目</span>
+            </div>
+            <ul>
+              {aiTpl.fields.map((f) => (
+                <li key={f.code}>
+                  <span>{f.label}</span>
+                  <span className="muted small">
+                    {FIELD_TYPE_LABELS[f.type] ?? f.type}
+                    {f.required ? '・必須' : ''}
+                    {f.options?.length ? `（${f.options.join(' / ')}）` : ''}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </section>
+
+      <div className="label-like">テンプレートから選ぶ</div>
       <div className="template-grid">
         {TEMPLATES.map((t) => (
           <button key={t.key} className={'template-card' + (sel.key === t.key ? ' selected' : '')} onClick={() => setSel(t)}>
@@ -67,9 +142,11 @@ export function AppNew() {
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder={sel.key === 'blank' ? '新しいアプリ' : sel.name.replace(/（.*）/, '')} maxLength={100} />
         </label>
         <div className="row end">
-          <a className="btn ghost" href={`#/t/${tid}`}>キャンセル</a>
+          <a className="btn ghost" href={`#/t/${tid}`}>
+            キャンセル
+          </a>
           <button className="btn primary" onClick={create} disabled={busy}>
-            {busy ? '作成中…' : sel.key === 'blank' ? '作成してフォームを編集' : '作成する'}
+            {busy ? '作成中…' : sel.key === 'blank' ? '作成してフォームを編集' : sel.key === 'ai' ? 'AI の設計で作成' : '作成する'}
           </button>
         </div>
       </div>
