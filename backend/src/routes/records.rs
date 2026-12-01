@@ -1551,3 +1551,40 @@ pub async fn aggregate(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>, Quer
         .await?;
     Ok(Json(v))
 }
+
+/// 変更履歴の1件を取り消す（Paca の Activity revert）。その変更の「変更前」の値に戻す更新を行い、新しい履歴として残す
+pub async fn revert(
+    State(st): State<AppState>,
+    ctx: TenantCtx,
+    Path((tid, aid, rid, hid)): Path<(String, i64, i64, i64)>,
+) -> AppResult<Json<Value>> {
+    let (t2, actor) = (ctx.tid.clone(), ctx.actor());
+    let values = ctx
+        .db
+        .read(move |c| {
+            visible_record(c, &t2, &actor, aid, rid)?;
+            let (action, detail): (String, String) = c
+                .query_row(
+                    "SELECT action, detail FROM record_history WHERE tenant_id = ?1 AND app_id = ?2 AND record_id = ?3 AND id = ?4",
+                    params![t2, aid, rid, hid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or(AppError::NotFound)?;
+            if action != "update" {
+                return Err(AppError::BadRequest("取り消せるのは項目の更新だけです".into()));
+            }
+            let d: Value = serde_json::from_str(&detail).unwrap_or(json!({}));
+            let mut m = Map::new();
+            for (k, v) in d["changes"].as_object().cloned().unwrap_or_default() {
+                m.insert(k, v["from"].clone());
+            }
+            Ok(m)
+        })
+        .await?;
+    if values.is_empty() {
+        return Err(AppError::BadRequest("取り消す変更がありません".into()));
+    }
+    let input = RecordInput { values, revision: None };
+    update(State(st), ctx, Path((tid, aid, rid)), Json(input)).await
+}

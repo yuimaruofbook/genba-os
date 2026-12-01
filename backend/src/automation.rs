@@ -55,6 +55,9 @@ pub struct Trigger {
     /// schedule: 毎日 HH:MM（サーバーのローカル時刻）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
+    /// 実行モード（Home Assistant 方式）: parallel = 毎回すぐ実行（既定） / single = 実行中なら新しい実行をスキップ
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -68,6 +71,19 @@ pub struct Step {
     /// 失敗しても次のステップに進む
     #[serde(default)]
     pub continue_on_error: bool,
+    /// 失敗時の再試行回数（Prefect の retries。0〜5）
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retries: u32,
+    /// 再試行までの待ち秒数（0〜300）
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retry_delay: u32,
+    /// このステップを実行する条件（n8n の IF。満たさなければこのステップだけ飛ばす）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub when: Vec<Condition>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +167,9 @@ fn validate(name: &str, trigger: &Trigger, conditions: &[Condition], steps: &[St
             return Err(format!("ステータス「{s}」がありません"));
         }
     }
+    if !matches!(trigger.mode.as_deref(), None | Some("parallel") | Some("single")) {
+        return Err("実行モードは parallel / single です".into());
+    }
     if trigger.kind == "schedule" {
         match (&trigger.every_minutes, &trigger.at) {
             (Some(m), _) if (5..=10080).contains(m) => {}
@@ -173,6 +192,17 @@ fn validate(name: &str, trigger: &Trigger, conditions: &[Condition], steps: &[St
             return Err(format!("ステップ{n}: 種類が不正です"));
         }
         let cfg = &s.config;
+        if s.retries > 5 || s.retry_delay > 300 {
+            return Err(format!("ステップ{n}: 再試行は5回・300秒までです"));
+        }
+        if !s.when.is_empty() && record_less {
+            return Err(format!("ステップ{n}: このトリガーには対象レコードが無いため、ステップの実行条件は使えません"));
+        }
+        for c in &s.when {
+            if !c.field.is_empty() && c.field != "$status" && app.field(&c.field).is_none() {
+                return Err(format!("ステップ{n}: 実行条件の項目「{}」がありません", c.field));
+            }
+        }
         let needs_record = matches!(s.kind.as_str(), "update_record" | "add_comment" | "run_action" | "filter");
         if needs_record && record_less {
             return Err(format!("ステップ{n}: このトリガーには対象レコードが無いため「{}」は使えません", step_label(&s.kind)));
@@ -376,6 +406,32 @@ pub async fn execute(st: &AppState, tid: &str, auto_id: i64, record_id: Option<i
     let t2 = tid.to_string();
     let auto = db.read(move |c| load(c, &t2, auto_id)).await?;
     let started = now();
+    if auto.trigger.mode.as_deref() == Some("single") {
+        let (t2, since) = (tid.to_string(), (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        let busy: i64 = db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM automation_runs WHERE tenant_id = ?1 AND automation_id = ?2 AND status = 'running' AND started_at >= ?3",
+                    params![t2, auto_id, since],
+                    |r| r.get(0),
+                )?)
+            })
+            .await?;
+        if busy > 0 {
+            let (t2, ev, st0) = (tid.to_string(), event.to_string(), started.clone());
+            let why = "前回の実行が終わっていないためスキップしました（実行モード: single）";
+            let run_id = db
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO automation_runs (tenant_id, automation_id, app_id, record_id, event, status, started_at, finished_at, duration_ms, error) VALUES (?1, ?2, ?3, ?4, ?5, 'skipped', ?6, ?6, 0, ?7)",
+                        params![t2, auto_id, auto.app_id, record_id, ev, st0, why],
+                    )?;
+                    Ok(c.last_insert_rowid())
+                })
+                .await?;
+            return Ok(json!({"id": run_id, "automation_id": auto_id, "status": "skipped", "error": why, "duration_ms": 0, "steps": [], "started_at": started, "event": event, "record_id": record_id}));
+        }
+    }
     let (t2, ev, st0) = (tid.to_string(), event.to_string(), started.clone());
     let app_id = auto.app_id;
     let run_id = db
@@ -417,6 +473,22 @@ pub async fn execute(st: &AppState, tid: &str, auto_id: i64, record_id: Option<i
     .await?;
     if status == "failed" {
         tracing::warn!("automation {auto_id} failed: {:?}", error);
+        // 失敗は作成者に通知（n8n の Error Workflow / Prefect の通知に相当）
+        let (t2, owner, name, err) = (tid.to_string(), auto.created_by.clone(), auto.name.clone(), error.clone().unwrap_or_default());
+        let _ = db
+            .call(move |c| {
+                crate::db::notify(
+                    c,
+                    &t2,
+                    &[owner],
+                    "",
+                    "automation_failed",
+                    &format!("自動化「{name}」が失敗しました"),
+                    &err.chars().take(200).collect::<String>(),
+                    json!({"automation_id": auto_id, "run_id": run_id}),
+                )
+            })
+            .await;
     }
     Ok(json!({"id": run_id, "automation_id": auto_id, "status": status, "error": error, "duration_ms": ms, "steps": log, "started_at": started, "event": event, "record_id": record_id}))
 }
@@ -455,13 +527,34 @@ async fn run_inner(st: &AppState, tid: &str, auto: &Auto, record_id: Option<i64>
     }
 
     for (i, step) in auto.steps.iter().enumerate() {
-        let t0 = Instant::now();
-        let out = run_step(st, &ctx, &app, step, &mut cx, record_id).await;
-        let ms = t0.elapsed().as_millis() as u64;
         let name = if step.name.is_empty() { step_label(&step.kind).to_string() } else { step.name.clone() };
+        // ステップごとの実行条件（満たさなければこのステップだけ飛ばす）
+        if !step.when.is_empty() {
+            let rec = &cx["record"];
+            let values: Map<String, Value> = rec.as_object().map(|o| o.iter().filter(|(k, _)| !k.starts_with('$')).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+            let status = rec["$status"].as_str();
+            if !step.when.iter().filter(|c| !c.field.is_empty()).all(|c| eval_condition(&app, &values, status, c)) {
+                log.push(json!({"index": i + 1, "type": step.kind, "name": name, "status": "skipped", "error": "実行条件に合わないため、このステップを飛ばしました", "ms": 0}));
+                cx["steps"].as_array_mut().unwrap().push(Value::Null);
+                continue;
+            }
+        }
+        let t0 = Instant::now();
+        let mut attempts = 0;
+        let out = loop {
+            attempts += 1;
+            let o = run_step(st, &ctx, &app, step, &mut cx, record_id).await;
+            match o {
+                StepOut::Err(_) if attempts <= step.retries as usize => {
+                    tokio::time::sleep(std::time::Duration::from_secs(step.retry_delay as u64)).await;
+                }
+                other => break other,
+            }
+        };
+        let ms = t0.elapsed().as_millis() as u64;
         match out {
             StepOut::Ok(v) => {
-                log.push(json!({"index": i + 1, "type": step.kind, "name": name, "status": "success", "output": truncate(v.clone()), "ms": ms}));
+                log.push(json!({"index": i + 1, "type": step.kind, "name": name, "status": "success", "output": truncate(v.clone()), "ms": ms, "attempts": attempts}));
                 cx["steps"].as_array_mut().unwrap().push(v);
             }
             StepOut::Skip(why) => {
@@ -469,7 +562,7 @@ async fn run_inner(st: &AppState, tid: &str, auto: &Auto, record_id: Option<i64>
                 return Ok(Some(why));
             }
             StepOut::Err(e) => {
-                log.push(json!({"index": i + 1, "type": step.kind, "name": name, "status": "failed", "error": e, "ms": ms}));
+                log.push(json!({"index": i + 1, "type": step.kind, "name": name, "status": "failed", "error": e, "ms": ms, "attempts": attempts}));
                 cx["steps"].as_array_mut().unwrap().push(json!({"error": e}));
                 if !step.continue_on_error {
                     return Err(format!("ステップ{}「{}」: {}", i + 1, name, e));
@@ -595,13 +688,18 @@ async fn run_step(st: &AppState, ctx: &TenantCtx, app: &AppRow, step: &Step, cx:
             }
         }
         "http_request" => {
-            let url = value_text(&render(&cfg["url"], cx));
+            // シークレット（n8n の Credentials）は HTTP ステップの中だけで {{secrets.名前}} として使える
+            let secrets = load_secrets(&ctx.db, &ctx.tid).await.unwrap_or_default();
+            let mut cx2 = cx.clone();
+            cx2["secrets"] = Value::Object(secrets.clone());
+            let url = value_text(&render(&cfg["url"], &cx2));
             let method = cfg["method"].as_str().unwrap_or("POST").to_string();
-            let headers = render(&cfg["headers"], cx);
-            let body = if cfg["body"].is_null() { None } else { Some(render(&cfg["body"], cx)) };
+            let headers = render(&cfg["headers"], &cx2);
+            let body = if cfg["body"].is_null() { None } else { Some(render(&cfg["body"], &cx2)) };
+            let mask = |s: String| secrets.values().filter_map(|v| v.as_str()).filter(|v| v.len() >= 4).fold(s, |acc, v| acc.replace(v, "****"));
             match crate::outbox::http_call(st, &method, &url, &headers, body.as_ref()).await {
-                Ok(v) => StepOut::Ok(v),
-                Err(e) => StepOut::Err(e),
+                Ok(v) => StepOut::Ok(serde_json::from_str(&mask(v.to_string())).unwrap_or(v)),
+                Err(e) => StepOut::Err(mask(e)),
             }
         }
         "ai" => {
@@ -613,7 +711,7 @@ async fn run_step(st: &AppState, ctx: &TenantCtx, app: &AppRow, step: &Step, cx:
             let system = cfg["system"].as_str().filter(|s| !s.is_empty()).map(|s| value_text(&render(&Value::String(s.into()), cx))).unwrap_or_else(|| {
                 "あなたは日本の業務アプリに組み込まれたアシスタントです。指示に簡潔に答えてください。前置きや説明は不要です。".into()
             });
-            let text = match ai::complete(st, &settings, &system, &prompt, cfg["max_tokens"].as_u64().unwrap_or(1000) as u32).await {
+            let text = match ai::complete_logged(st, &ctx.db, &ctx.tid, &settings, "automation", &system, &prompt, cfg["max_tokens"].as_u64().unwrap_or(1000) as u32).await {
                 Ok(t) => t.trim().to_string(),
                 Err(e) => return StepOut::Err(e),
             };
@@ -1098,4 +1196,109 @@ mod tests {
         assert!(next_run(&Trigger { kind: "schedule".into(), at: Some("09:00".into()), ..Default::default() }).is_some());
         assert!(next_run(&Trigger { kind: "schedule".into(), at: Some("bad".into()), ..Default::default() }).is_none());
     }
+}
+
+// ============================================================ シークレット・再実行
+
+pub async fn load_secrets(db: &crate::db::Db, tid: &str) -> AppResult<Map<String, Value>> {
+    let tid = tid.to_string();
+    db.read(move |c| {
+        let mut s = c.prepare("SELECT name, value FROM secrets WHERE tenant_id = ?1")?;
+        let rows = s.query_map([&tid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut m = Map::new();
+        for r in rows {
+            let (k, v) = r?;
+            m.insert(k, Value::String(v));
+        }
+        Ok(m)
+    })
+    .await
+}
+
+/// 実行履歴から同じ対象でもう一度実行する（Prefect / n8n の Retry）
+pub async fn rerun(State(st): State<AppState>, ctx: TenantCtx, Path((_, run_id)): Path<(String, i64)>) -> AppResult<Json<Value>> {
+    let (tid, actor) = (ctx.tid.clone(), ctx.actor());
+    let (aid, rid, event) = ctx
+        .db
+        .read(move |c| {
+            let (aid, rid, event): (i64, Option<i64>, String) = c
+                .query_row("SELECT automation_id, record_id, event FROM automation_runs WHERE tenant_id = ?1 AND id = ?2", params![tid, run_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?
+                .ok_or(AppError::NotFound)?;
+            let a = load(c, &tid, aid)?;
+            if !perm::compute(&actor, &load_app(c, &tid, a.app_id)?).manage {
+                return Err(forbidden());
+            }
+            Ok((aid, rid, event))
+        })
+        .await?;
+    let run = execute(&st, &ctx.tid, aid, rid, if event == "record.deleted" { "record.deleted" } else { "rerun" }, json!({})).await?;
+    Ok(Json(run))
+}
+
+/// シークレット一覧（値は伏せる）。組織の管理者のみ
+pub async fn secrets_list(ctx: TenantCtx) -> AppResult<Json<Value>> {
+    ctx.require_admin()?;
+    let tid = ctx.tid.clone();
+    let v = ctx
+        .db
+        .read(move |c| {
+            let mut s = c.prepare("SELECT name, value, updated_at, updated_by FROM secrets WHERE tenant_id = ?1 ORDER BY name")?;
+            let rows = s
+                .query_map([&tid], |r| {
+                    let v: String = r.get(1)?;
+                    let tail: String = v.chars().rev().take(if v.chars().count() > 8 { 3 } else { 0 }).collect::<Vec<_>>().into_iter().rev().collect();
+                    Ok(json!({"name": r.get::<_, String>(0)?, "preview": format!("****{tail}"), "updated_at": r.get::<_, String>(2)?, "updated_by": r.get::<_, String>(3)?}))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await?;
+    Ok(Json(json!({"secrets": v})))
+}
+
+#[derive(Deserialize)]
+pub struct SecretInput {
+    value: String,
+}
+
+pub async fn secrets_put(ctx: TenantCtx, Path((_, name)): Path<(String, String)>, Json(r): Json<SecretInput>) -> AppResult<Json<Value>> {
+    ctx.require_admin()?;
+    if name.is_empty() || name.len() > 64 || !name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+        return Err(bad("名前は半角英数字と _ （64文字まで）で指定してください"));
+    }
+    if r.value.is_empty() || r.value.len() > 8000 {
+        return Err(bad("値が空か、長すぎます"));
+    }
+    let (tid, uid) = (ctx.tid.clone(), ctx.user.id.clone());
+    ctx.db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO secrets (tenant_id, name, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(tenant_id, name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+                params![tid, name, r.value, now(), uid],
+            )?;
+            crate::db::audit(c, &tid, &uid, "secret.put", &name, json!({}))?;
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn secrets_delete(ctx: TenantCtx, Path((_, name)): Path<(String, String)>) -> AppResult<Json<Value>> {
+    ctx.require_admin()?;
+    let (tid, uid) = (ctx.tid.clone(), ctx.user.id.clone());
+    ctx.db
+        .call(move |c| {
+            let n = c.execute("DELETE FROM secrets WHERE tenant_id = ?1 AND name = ?2", params![tid, name])?;
+            if n == 0 {
+                return Err(AppError::NotFound);
+            }
+            crate::db::audit(c, &tid, &uid, "secret.delete", &name, json!({}))?;
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({"ok": true})))
 }

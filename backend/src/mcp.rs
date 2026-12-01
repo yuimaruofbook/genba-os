@@ -156,6 +156,9 @@ async fn dispatch(st: &AppState, ctx: &TenantCtx, m: Value) -> Option<Value> {
         "tools/call" => {
             let name = m["params"]["name"].as_str().unwrap_or("").to_string();
             let args = m["params"]["arguments"].clone();
+            if !tools().as_array().map(|a| a.iter().any(|t| t["name"] == name.as_str())).unwrap_or(false) {
+                return Some(rpc_error(id, -32602, &format!("Unknown tool: {name}")));
+            }
             Ok(match call_tool(st, ctx, &name, &args).await {
                 Ok(v) => {
                     let text = serde_json::to_string_pretty(&v).unwrap_or_default();

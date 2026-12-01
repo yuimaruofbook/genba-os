@@ -193,6 +193,8 @@ export interface Trigger {
   to_status?: string | null
   every_minutes?: number | null
   at?: string | null
+  /** parallel（既定）: 毎回実行 / single: 実行中なら新しい実行をスキップ */
+  mode?: 'parallel' | 'single' | null
 }
 
 export interface Step {
@@ -200,6 +202,9 @@ export interface Step {
   name: string
   config: any
   continue_on_error?: boolean
+  retries?: number
+  retry_delay?: number
+  when?: Condition[]
 }
 
 export interface Automation {
@@ -234,6 +239,7 @@ export interface StepLog {
   output?: any
   error?: string
   ms: number
+  attempts?: number
 }
 
 export interface RunLog {

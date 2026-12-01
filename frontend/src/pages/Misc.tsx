@@ -13,12 +13,12 @@ interface Notif {
   kind: string
   title: string
   body: string
-  link: { app_id?: number; record_id?: number }
+  link: { app_id?: number; record_id?: number; automation_id?: number; run_id?: number }
   read: boolean
   created_at: string
 }
 
-const KIND_ICON: Record<string, string> = { assigned: 'inbox', status: 'check', mention: 'message', comment: 'message' }
+const KIND_ICON: Record<string, string> = { assigned: 'inbox', status: 'check', mention: 'message', comment: 'message', automation_failed: 'zap' }
 
 export function Notifications() {
   const { tid, refreshUnread } = useTenant()
@@ -32,6 +32,7 @@ export function Notifications() {
     if (!n.read) await post(`/t/${tid}/notifications/read`, { ids: [n.id] }).catch(() => {})
     refreshUnread()
     if (n.link.app_id && n.link.record_id) navigate(`/t/${tid}/apps/${n.link.app_id}/records/${n.link.record_id}`)
+    else if (n.link.automation_id) navigate(`/t/${tid}/automations/${n.link.automation_id}`)
     else load()
   }
   const readAll = async () => {

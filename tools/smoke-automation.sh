@@ -83,6 +83,38 @@ check "manual buttons listed" "$(req GET /t/$T/apps/$A/manual-automations | jq -
 r=$(req POST /t/$T/automations/$AU3/run '{"record_id":'$R1'}')
 check "manual run success" "$(echo "$r" | jq -r .status)" success
 check "http step delivered" "$(grep -c '大口案件' "$LOG")" 1
+# シークレット（HTTP ステップだけで使え、履歴では伏せられる）
+req PUT /t/$T/secrets/API_KEY '{"value":"sk-test-123456789"}' >/dev/null
+check "secret saved" "$(st)" 200
+check "secret masked in list" "$(req GET /t/$T/secrets | jq -r '.secrets[0].preview')" "****789"
+req PUT /t/$T/secrets/bad-name '{"value":"x"}' >/dev/null
+check "secret name validated" "$(st)" 400
+r=$(req POST /t/$T/automations '{"app_id":'$A',"name":"鍵つき送信","trigger":{"type":"manual"},"steps":[{"type":"http_request","config":{"method":"POST","url":"http://127.0.0.1:'$PORT'/k","headers":{"Authorization":"Bearer {{secrets.API_KEY}}"},"body":{"echo":"{{secrets.API_KEY}}"}}}]}')
+r=$(req POST /t/$T/automations/$(echo "$r" | jq -r .id)/run '{"record_id":'$R1'}')
+check "secret sent in header" "$(grep -c 'Bearer sk-test-123456789' "$LOG")" 1
+check "secret not stored in run log" "$(echo "$r" | grep -c 'sk-test-123456789')" 0
+# ステップごとの実行条件・再試行・実行モード
+r=$(req POST /t/$T/automations '{"app_id":'$A',"name":"条件つきステップ","trigger":{"type":"manual","mode":"single"},"steps":[{"type":"add_comment","when":[{"field":"amount","op":"gte","value":1000000}],"config":{"body":"超高額"}},{"type":"add_comment","when":[{"field":"amount","op":"gte","value":1000}],"config":{"body":"高額"}}]}')
+AW=$(echo "$r" | jq -r .id); check "when/mode accepted" "$(st)" 200
+r=$(req POST /t/$T/automations/$AW/run '{"record_id":'$R1'}')
+check "step skipped by when" "$(echo "$r" | jq -r '.steps[0].status')" skipped
+check "next step ran" "$(echo "$r" | jq -r '.steps[1].status')" success
+req POST /t/$T/automations '{"app_id":'$A',"name":"x","trigger":{"type":"manual","mode":"queued"},"steps":[{"type":"add_comment","config":{"body":"x"}}]}' >/dev/null
+check "bad mode refused" "$(st)" 400
+r=$(req POST /t/$T/automations '{"app_id":'$A',"name":"再試行","trigger":{"type":"manual"},"steps":[{"type":"http_request","retries":2,"retry_delay":0,"config":{"url":"https://127.0.0.1:1/never"}}]}')
+AR=$(echo "$r" | jq -r .id)
+r=$(req POST /t/$T/automations/$AR/run '{"record_id":'$R1'}')
+check "retried 3 attempts" "$(echo "$r" | jq -r '.steps[0].attempts')" 3
+RUN=$(echo "$r" | jq -r .id)
+check "failure notifies owner" "$(req GET /t/$T/notifications | jq -r '[.notifications[]|select(.kind=="automation_failed")]|length >= 1')" true
+r=$(req POST /t/$T/automation-runs/$RUN/rerun)
+check "rerun creates new run" "$(echo "$r" | jq -r '.id != '$RUN' and .event == "rerun"')" true
+# 変更履歴の取り消し
+req PUT /t/$T/apps/$A/records/$R1 '{"values":{"category":"取り消し前"}}' >/dev/null
+H=$(req GET /t/$T/apps/$A/records/$R1/history | jq -r '[.history[]|select(.action=="update")][0].id')
+req POST /t/$T/apps/$A/records/$R1/history/$H/revert >/dev/null
+check "revert ok" "$(st)" 200
+check "reverted value" "$(req GET /t/$T/apps/$A/records/$R1 | jq -r '.record.values.category // ""')" ""
 kill $RPID 2>/dev/null
 r=$(req POST /t/$T/automations '{"app_id":'$A',"name":"フォームから登録","trigger":{"type":"webhook"},"steps":[{"type":"create_record","config":{"values":{"subject":"{{trigger.body.name}}さんから","amount":"{{trigger.body.yen}}"}}}]}')
 HOOK=$(echo "$r" | jq -r .hook_url)
@@ -140,6 +172,10 @@ if [ -n "$AI_BASE_URL" ]; then
   check "ai generate-app" "$(echo "$r" | jq -r '.fields|length > 3')" true
   r=$(req POST /t/$T/apps/$A/ai/query '{"question":"金額が10万円以上のもの"}')
   check "ai nl query" "$(echo "$r" | jq -r '.filters[0].field')" amount
+  r=$(req POST /t/$T/ai/chat '{"messages":[{"role":"user","content":"問い合わせアプリに金額が10万円以上のレコードは何件ありますか？ツールで調べて数字で答えてください"}]}')
+  check "ai assistant used tools" "$(echo "$r" | jq -r '.steps|length > 0')" true
+  echo "  assistant: $(echo "$r" | jq -r .reply | head -c 300)"
+  check "ai logs recorded" "$(req GET /t/$T/ai/logs | jq -r '.week.calls >= 4')" true
 fi
 
 echo "==== $pass passed, $fail failed ===="

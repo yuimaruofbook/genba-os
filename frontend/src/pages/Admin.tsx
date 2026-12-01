@@ -1,16 +1,16 @@
-// 管理コンソール（概要・自動化の実行履歴・AI 設定・システム情報）
+// 管理コンソール（概要・自動化の実行履歴・シークレット・AI 設定・AI ログ・システム情報）
 import { useCallback, useEffect, useState } from 'react'
-import { errorMessage, get, post, put } from '../api'
+import { del, errorMessage, get, post, put } from '../api'
 import { Icon } from '../components/icons'
 import { ErrorBox, Loading, Tabs } from '../components/ui'
-import { toast } from '../feedback'
+import { confirmDialog, toast } from '../feedback'
 import { fmtDateTime, fmtRelative, fmtSize } from '../format'
 import { navigate } from '../router'
 import { useTenant } from '../session'
 import type { RunLog } from '../types'
 import { RunModal, StatusBadge } from './Automations'
 
-type Tab = 'overview' | 'runs' | 'ai' | 'system'
+type Tab = 'overview' | 'runs' | 'secrets' | 'ai' | 'ailogs' | 'system'
 
 export function Admin({ query }: { query: URLSearchParams }) {
   const { tid, isAdmin } = useTenant()
@@ -32,13 +32,15 @@ export function Admin({ query }: { query: URLSearchParams }) {
         </div>
       </div>
       <Tabs<Tab>
-        tabs={[['overview', '概要'], ['runs', '自動化の実行履歴'], ['ai', 'AI 設定'], ['system', 'システム']]}
+        tabs={[['overview', '概要'], ['runs', '自動化の実行履歴'], ['secrets', 'シークレット'], ['ai', 'AI 設定'], ['ailogs', 'AI ログ'], ['system', 'システム']]}
         value={tab}
         onChange={(t) => navigate(`/t/${tid}/admin?tab=${t}`)}
       />
       {tab === 'overview' && <Overview />}
       {tab === 'runs' && <Runs />}
+      {tab === 'secrets' && <Secrets />}
       {tab === 'ai' && <AiSettings />}
+      {tab === 'ailogs' && <AiLogs />}
       {tab === 'system' && <System />}
     </div>
   )
@@ -398,6 +400,169 @@ function System() {
         </dd>
       </dl>
       <p className="help">バックアップは「データの保存先」フォルダをそのままコピーしてください。</p>
+    </div>
+  )
+}
+
+// ---------- シークレット（n8n の Credentials に相当。HTTP ステップで {{secrets.名前}} として使う）
+function Secrets() {
+  const { tid } = useTenant()
+  const [list, setList] = useState<any[] | null>(null)
+  const [name, setName] = useState('')
+  const [value, setValue] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const load = useCallback(() => get(`/t/${tid}/secrets`).then((r) => setList(r.secrets)), [tid])
+  useEffect(() => {
+    load().catch((e) => setError(errorMessage(e)))
+  }, [load])
+  const save = async () => {
+    setError(null)
+    try {
+      await put(`/t/${tid}/secrets/${encodeURIComponent(name.trim())}`, { value })
+      toast.success(`シークレット ${name.trim()} を保存しました`)
+      setName('')
+      setValue('')
+      load()
+    } catch (e) {
+      setError(errorMessage(e))
+    }
+  }
+  const remove = async (n: string) => {
+    if (!(await confirmDialog({ title: `シークレット ${n} を削除しますか？`, message: 'これを使っている自動化の HTTP ステップは失敗するようになります。', danger: true, confirmLabel: '削除' }))) return
+    await del(`/t/${tid}/secrets/${encodeURIComponent(n)}`).catch((e) => toast.error(errorMessage(e)))
+    load()
+  }
+  return (
+    <div className="stack">
+      <div className="info-box small">
+        API キーやトークンを保存し、自動化の「HTTP リクエスト」ステップで <code>{'{{secrets.名前}}'}</code> として使えます。値は保存後に表示されず、実行履歴でも <code>****</code> に置き換えて記録します。
+      </div>
+      <ErrorBox error={error} />
+      <div className="panel">
+        <h3>追加・上書き</h3>
+        <div className="row wrap">
+          <input placeholder="名前（例: SLACK_TOKEN）" value={name} onChange={(e) => setName(e.target.value.replace(/[^A-Za-z0-9_]/g, ''))} maxLength={64} />
+          <input className="grow" type="password" placeholder="値" value={value} onChange={(e) => setValue(e.target.value)} autoComplete="off" />
+          <button className="btn primary" onClick={save} disabled={!name.trim() || !value}>
+            保存
+          </button>
+        </div>
+      </div>
+      {list === null ? (
+        <Loading />
+      ) : list.length === 0 ? (
+        <p className="muted">シークレットはまだありません</p>
+      ) : (
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>名前</th>
+                <th>値</th>
+                <th>使い方</th>
+                <th>更新</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {list.map((x) => (
+                <tr key={x.name}>
+                  <td>
+                    <b>{x.name}</b>
+                  </td>
+                  <td className="mono muted">{x.preview}</td>
+                  <td>
+                    <code>{`{{secrets.${x.name}}}`}</code>
+                  </td>
+                  <td className="muted small nowrap">{fmtRelative(x.updated_at)}</td>
+                  <td>
+                    <button className="icon-btn" onClick={() => remove(x.name)} aria-label={`${x.name} を削除`}>
+                      <Icon name="trash" size={15} />
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ---------- AI ログ（Dify の LLMOps に相当: 呼び出しごとの用途・モデル・所要時間・失敗）
+const PURPOSE: Record<string, string> = {
+  assistant: 'アシスタント',
+  automation: '自動化',
+  generate_app: 'アプリ設計',
+  nl_query: '自然文検索',
+  test: '接続テスト',
+}
+
+function AiLogs() {
+  const { tid } = useTenant()
+  const [data, setData] = useState<any>(null)
+  const [error, setError] = useState<string | null>(null)
+  const load = useCallback(() => get(`/t/${tid}/ai/logs`).then(setData).catch((e) => setError(errorMessage(e))), [tid])
+  useEffect(() => {
+    load()
+  }, [load])
+  if (error) return <ErrorBox error={error} />
+  if (!data) return <Loading />
+  const w = data.week
+  return (
+    <div className="stack">
+      <div className="stat-row">
+        {[
+          ['直近7日の呼び出し', String(w.calls), 'sparkles'],
+          ['失敗', String(w.failures), 'x'],
+          ['平均応答時間', `${(w.avg_ms / 1000).toFixed(1)} 秒`, 'clock'],
+        ].map(([label, value, icon]) => (
+          <div key={label} className="stat-card">
+            <span className="stat-icon">
+              <Icon name={icon as any} size={18} />
+            </span>
+            <div>
+              <div className="stat-label">{label}</div>
+              <div className="stat-value">{value}</div>
+            </div>
+          </div>
+        ))}
+      </div>
+      {data.logs.length === 0 ? (
+        <p className="muted">AI の呼び出しはまだありません</p>
+      ) : (
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>日時</th>
+                <th>用途</th>
+                <th>モデル</th>
+                <th>結果</th>
+                <th className="num">所要</th>
+                <th className="num">入力 / 出力（文字）</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.logs.map((l: any) => (
+                <tr key={l.id}>
+                  <td className="nowrap">{fmtDateTime(l.created_at)}</td>
+                  <td>{PURPOSE[l.purpose] ?? l.purpose}</td>
+                  <td className="small">
+                    {l.model} <span className="muted">({l.provider})</span>
+                  </td>
+                  <td><span className={'run-badge ' + (l.ok ? 'success' : 'failed')} title={l.error ?? ''}>{l.ok ? '成功' : '失敗'}</span></td>
+                  <td className="num">{(l.ms / 1000).toFixed(1)} 秒</td>
+                  <td className="num muted">
+                    {l.prompt_chars.toLocaleString()} / {l.output_chars.toLocaleString()}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   )
 }

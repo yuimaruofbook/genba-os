@@ -37,6 +37,7 @@ export const STEPS: { type: string; label: string; icon: string; desc: string; r
 
 const STATUS_LABEL: Record<string, string> = { success: '成功', failed: '失敗', skipped: '中止', running: '実行中' }
 const EVENT_LABEL: Record<string, string> = {
+  rerun: '再実行',
   'record.created': '追加',
   'record.updated': '更新',
   'record.status': 'ステータス変更',
@@ -516,7 +517,7 @@ export function AutomationEditor({ id, query }: { id: number | null; query: URLS
                 <button
                   key={t.type}
                   className={'trigger-opt' + (draft.trigger.type === t.type ? ' selected' : '')}
-                  onClick={() => set({ trigger: { type: t.type, ...(t.type === 'schedule' ? { at: '09:00' } : {}) } })}
+                  onClick={() => set({ trigger: { type: t.type, mode: draft.trigger.mode, ...(t.type === 'schedule' ? { at: '09:00' } : {}) } })}
                 >
                   <Icon name={t.icon} size={16} />
                   <span>
@@ -526,7 +527,14 @@ export function AutomationEditor({ id, query }: { id: number | null; query: URLS
                 </button>
               ))}
             </div>
-            <TriggerOptions app={app} trigger={draft.trigger} onChange={(trigger) => set({ trigger })} hookUrl={saved?.hook_url ?? null} />
+            <TriggerOptions app={app} trigger={draft.trigger} onChange={(trigger) => set({ trigger: { ...trigger, mode: draft.trigger.mode } })} hookUrl={saved?.hook_url ?? null} />
+            <label className="inline-field small mode-row" title="Home Assistant の実行モードに相当">
+              <span className="muted">同時に起動されたとき</span>
+              <select value={draft.trigger.mode ?? 'parallel'} onChange={(e) => set({ trigger: { ...draft.trigger, mode: e.target.value === 'single' ? 'single' : null } })}>
+                <option value="parallel">毎回すぐ実行する</option>
+                <option value="single">実行中なら新しい実行をスキップ</option>
+              </select>
+            </label>
           </section>
 
           {/* ---- 条件 ---- */}
@@ -558,9 +566,41 @@ export function AutomationEditor({ id, query }: { id: number | null; query: URLS
                 </button>
               </div>
               <StepConfig step={s} app={app} recordBased={recordBased} aiEnabled={aiEnabled} onChange={(config) => setStep(i, { config })} />
-              <label className="check small">
-                <input type="checkbox" checked={!!s.continue_on_error} onChange={(e) => setStep(i, { continue_on_error: e.target.checked })} /> 失敗しても次のステップに進む
-              </label>
+              <details className="step-adv" open={!!(s.when?.length || s.retries)}>
+                <summary>
+                  詳細設定
+                  {s.when?.length ? <span className="tag">実行条件 {s.when.length}</span> : null}
+                  {s.retries ? <span className="tag">再試行 {s.retries}回</span> : null}
+                  {s.continue_on_error ? <span className="tag">失敗しても続行</span> : null}
+                </summary>
+                {recordBased && (
+                  <div className="step-adv-row">
+                    <span className="muted small">このステップを実行する条件（満たさなければ、このステップだけ飛ばします）</span>
+                    <FilterEditor app={app} value={s.when ?? []} onChange={(when: Condition[]) => setStep(i, { when })} />
+                  </div>
+                )}
+                <div className="step-adv-opts small">
+                  <label className="inline-field">
+                    失敗したら
+                    <select value={s.retries ?? 0} onChange={(e) => setStep(i, { retries: Number(e.target.value) })}>
+                      {[0, 1, 2, 3, 4, 5].map((n) => (
+                        <option key={n} value={n}>
+                          {n === 0 ? '再試行しない' : `${n}回まで再試行`}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {!!s.retries && (
+                    <label className="inline-field">
+                      間隔
+                      <input type="number" min={0} max={300} value={s.retry_delay ?? 0} onChange={(e) => setStep(i, { retry_delay: Math.max(0, Math.min(300, Number(e.target.value))) })} style={{ width: 70 }} /> 秒
+                    </label>
+                  )}
+                  <label className="check">
+                    <input type="checkbox" checked={!!s.continue_on_error} onChange={(e) => setStep(i, { continue_on_error: e.target.checked })} /> 失敗しても次のステップに進む
+                  </label>
+                </div>
+              </details>
             </section>
           ))}
 
@@ -1117,15 +1157,28 @@ export function RunModal({ runId, onClose }: { runId: number; onClose: () => voi
     get(`/t/${tid}/automation-runs/${runId}`).then(setRun).catch(() => {})
   }, [tid, runId])
   return (
-    <Modal title={`実行 #${runId}`} onClose={onClose} wide>
-      {run ? <RunView run={run} /> : <Loading />}
+    <Modal title={`実行 #${run?.id ?? runId}`} onClose={onClose} wide>
+      {run ? <RunView run={run} onReplace={setRun} /> : <Loading />}
     </Modal>
   )
 }
 
 /** Prefect 風の実行タイムライン */
-export function RunView({ run }: { run: RunLog }) {
+export function RunView({ run, onReplace }: { run: RunLog; onReplace?: (r: RunLog) => void }) {
   const { tid } = useTenant()
+  const [busy, setBusy] = useState(false)
+  const rerun = async () => {
+    setBusy(true)
+    try {
+      const r: RunLog = await post(`/t/${tid}/automation-runs/${run.id}/rerun`)
+      toast.success(r.status === 'success' ? 'もう一度実行しました' : `再実行の結果: ${r.status}`)
+      onReplace?.(r)
+    } catch (e) {
+      toast.error(errorMessage(e))
+    } finally {
+      setBusy(false)
+    }
+  }
   return (
     <div className="run-view">
       <div className="row wrap small">
@@ -1134,6 +1187,11 @@ export function RunView({ run }: { run: RunLog }) {
         {run.record_id && run.app_id && <a href={`#/t/${tid}/apps/${run.app_id}/records/${run.record_id}`}>レコード #{run.record_id}</a>}
         <span className="muted">{fmtDateTime(run.started_at)}</span>
         {run.duration_ms !== null && <span className="muted">{run.duration_ms} ms</span>}
+        {onReplace && run.status !== 'running' && (
+          <button className="btn small" onClick={rerun} disabled={busy} title="同じ対象でもう一度実行します（Prefect / n8n の Retry）">
+            <Icon name="history" size={14} /> {busy ? '実行中…' : 'もう一度実行'}
+          </button>
+        )}
       </div>
       {run.error && <div className={run.status === 'skipped' ? 'info-box small' : 'error-box small'}>{run.error}</div>}
       <ol className="timeline">
@@ -1144,9 +1202,10 @@ export function RunView({ run }: { run: RunLog }) {
               <b className="grow">
                 {s.index}. {s.name}
               </b>
+              {(s.attempts ?? 1) > 1 && <span className="tag">{s.attempts}回目で{s.status === 'success' ? '成功' : '失敗'}</span>}
               <span className="muted small">{s.ms} ms</span>
             </div>
-            {s.error && <div className="field-error small pre">{s.error}</div>}
+            {s.error && <div className={(s.status === 'skipped' ? 'muted' : 'field-error') + ' small pre'}>{s.error}</div>}
             {s.output !== undefined && s.output !== null && (
               <details>
                 <summary className="small muted">出力</summary>

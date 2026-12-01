@@ -6,6 +6,9 @@
 - **Prefect**: 実行ごとの状態（成功・失敗・中止）と、各ステップの入出力・所要時間を残す実行履歴
 - **Dify**: LLM をワークフローの1ステップとして使う、接続先（OpenAI 互換 / Anthropic / ローカル）の切り替え
 - **Plane**: 管理画面（God mode）での利用状況の一覧
+- **Paca**: 画面内の AI アシスタント、変更履歴の取り消し
+
+機能ごとの比較表は [feature-parity.md](feature-parity.md)。
 
 ## 自動化
 
@@ -26,7 +29,13 @@
 ### 条件とステップ
 
 - 条件（任意）: レコードの値に対する条件をすべて満たすときだけ実行。満たさない場合は「中止」として履歴に残る。
-- ステップは上から順に実行。失敗したらそこで止まる（「失敗しても次に進む」も選べる）。
+- ステップは上から順に実行。失敗したらそこで止まる。
+- ステップの「詳細設定」:
+  - **実行条件**（n8n の IF）: 満たさないときはそのステップだけ飛ばす
+  - **再試行**（Prefect の retries）: 失敗したら最大5回、0〜300秒おきにやり直す。履歴に試行回数が残る
+  - **失敗しても次のステップに進む**
+- **実行モード**（Home Assistant の mode）: 「毎回すぐ実行する」（既定）／「実行中なら新しい実行をスキップ」
+- 失敗すると作成者に通知が届く。実行履歴の「もう一度実行」で同じ対象に再実行できる。
 
 | ステップ | 内容 | 後のステップで使える値 |
 |---|---|---|
@@ -43,6 +52,8 @@
 ### 変数（テンプレート）
 
 `{{record.項目コード}}` `{{record.$id}}` `{{record.$status}}` `{{trigger.body.xxx}}` `{{steps.1.text}}` `{{today}}`（YYYY-MM-DD） `{{now}}` `{{app.name}}` `{{automation.name}}`
+
+HTTP リクエストのステップでは `{{secrets.名前}}` も使える（管理コンソール →「シークレット」で登録。n8n の Credentials に相当）。値は画面に再表示されず、実行履歴では `****` に置き換えて記録する。
 
 値が `{{...}}` だけのときは型（数値・配列）をそのまま渡す。例: 数値項目に `{{record.$id}}`。
 
@@ -69,6 +80,8 @@
 - アプリ作成 →「AI に作ってもらう」: 説明文からフォーム（項目・種類・選択肢・計算式）を設計
 - レコード一覧 →「AI に聞く」: 自然文を絞り込み条件に変換（例: 「今月作成されて金額が10万円以上のもの」）
 - 自動化の「AI に依頼」ステップ: 要約・分類・返信文の下書きなど
+- **AI アシスタント**（画面右下のボタン、または Ctrl+J）: 会話しながらデータを調べる・集計する・登録や更新をする。MCP と同じツール（`list_apps` `describe_app` `search_records` `get_record` `aggregate` `create_record` `update_record` `add_comment` `run_process_action`）を、**ログインしている人の権限で**使う。削除と自動化の実行はさせない。回答ごとに使ったツールと引数を表示する。OpenAI 互換の tools と Anthropic の tool_use の両方に対応（ツール対応モデルが必要）
+- **AI ログ**（管理コンソール）: 呼び出しごとの用途・モデル・所要時間・成否・入出力文字数（Dify の LLMOps に相当）
 
 ## AI エージェント（MCP）
 
@@ -84,10 +97,17 @@ claude mcp add --transport http genba-os http://127.0.0.1:8080/api/mcp
 
 ツール: `list_apps` `describe_app` `search_records` `get_record` `create_record` `update_record` `delete_record` `run_process_action` `add_comment` `aggregate` `create_app` `list_automations` `run_automation`
 
+公式 SDK（`@modelcontextprotocol/sdk`）のクライアントでの動作確認:
+
+```powershell
+npm i --no-save --prefix $env:TEMP\mcp-sdk @modelcontextprotocol/sdk@1.32.2
+$env:MCP_SDK_DIR="$env:TEMP\mcp-sdk\node_modules"; $env:GENBA_URL="http://127.0.0.1:8080"; node tools/mcp-client-check.mjs
+```
+
 ## テスト
 
 ```powershell
 bash tools/smoke-automation.sh
 ```
 
-（`GENBA_URL` で対象サーバー、`AI_BASE_URL` と `AI_MODEL` を指定すると AI の確認も行う。CI では AI 以外の 40 項目以上を毎回実行）
+（`GENBA_URL` で対象サーバー、`AI_BASE_URL` と `AI_MODEL` を指定すると AI（アシスタントのツール呼び出しを含む）の確認も行う。CI では AI 以外の約 55 項目と、公式 MCP SDK クライアントでの確認を毎回実行）

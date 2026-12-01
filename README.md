@@ -4,7 +4,7 @@
 要件定義書 v1.0 の Must / Should 項目を実装済み。**10万レコードのアプリで一覧・並び替え・絞り込み・検索が約2〜11ms**。
 同じPC・同じ10万件で OSS 競合 **NocoDB 0.301.3 / Directus 12.7.0 / NocoBase 2.2.53（PostgreSQL）** を実測比較し、**3製品すべてに対して全13項目で上回りました**（操作ごとに1.4〜44倍速く、同時アクセスの処理量は2.8〜6.6倍。[ベンチマークと競合比較](docs/benchmark.md)）。
 
-自動化（ワークフロー）・AI（OpenAI / Claude / ローカル Ollama）・AI エージェント向け MCP サーバー・OpenAPI を内蔵（[自動化・AI・MCP ガイド](docs/automation.md)）。
+自動化（ワークフロー）・AI（OpenAI / Claude / ローカル Ollama）・AI エージェント向け MCP サーバー・OpenAPI を内蔵（[自動化・AI・MCP ガイド](docs/automation.md)、[参考リポジトリとの機能比較](docs/feature-parity.md)）。
 
 - バックエンド: Rust（Axum + Tokio + SQLite / rusqlite）
 - フロントエンド: TypeScript + React + Vite（依存は React のみ）
@@ -22,10 +22,10 @@
 | 6.6 通知 | ✅ アプリ内通知、**メール通知**（Resend 互換 API、トランザクショナル・アウトボックスで再送）、ユーザーごとの通知設定 |
 | 6.7 ダッシュボード | ✅ ホームの集計カード、アプリごとの件数・合計の棒グラフ集計（日/月/年） |
 | 6.8 API | ✅ REST API（呼び出し回数の上限なし）、APIトークン（Bearer、テナント限定）、**Webhook**（HMAC-SHA256 署名・SSRF 対策・自動再送・送信履歴・テスト送信） / ⏳ OAuth は Phase 2 |
-| 自動化（ワークフロー） | ✅ **トリガー → 条件 → ステップ**の自動化（Home Assistant / n8n 方式）。トリガー: 追加・更新（項目指定）・ステータス変更・削除・スケジュール（毎日 HH:MM / N分ごと）・手動ボタン・**受信 Webhook URL**。ステップ: 絞り込み・レコード更新/作成（別アプリへも）・コメント・通知・**HTTP リクエスト**（Slack/Teams/外部API）・**AI**・プロセスを進める・件数集計。`{{record.項目}}` `{{steps.1.text}}` などの変数、テンプレート6種、**実行履歴（各ステップの入出力・所要時間・エラー、Prefect 風タイムライン）**、テスト実行。自動化の連鎖ループ防止、作成者の権限で実行 |
-| AI | ✅ OpenAI 互換（OpenAI・Ollama・LM Studio・vLLM 等）/ Anthropic（Claude）を組織ごとに設定。**説明文からアプリを自動設計**、**自然文で検索（「今月の高額で未完了」→ 絞り込み条件）**、自動化の AI ステップ（要約・分類・下書き → 項目に保存）。ローカルの Ollama ならデータは外部に出ない |
-| AI エージェント連携 | ✅ **MCP サーバー**（`/api/mcp`、Streamable HTTP）。Claude Code / Claude Desktop / Cursor / VS Code / Dify / n8n から 13 ツール（アプリ構造の取得、レコード検索・登録・更新・削除、承認フロー、コメント、集計、アプリ作成、自動化の実行）。設定スニペットを画面で生成。`/api/llms.txt`（AI 向けガイド） |
-| 管理コンソール | ✅ 利用状況（レコード・アプリ・メンバー・容量）、14日間の登録推移、自動化の成功/失敗と最近の失敗、Webhook 失敗・配信待ちの警告、AI 設定（接続テスト付き）、システム情報 |
+| 自動化（ワークフロー） | ✅ **トリガー → 条件 → ステップ**の自動化（Home Assistant / n8n 方式）。トリガー: 追加・更新（項目指定）・ステータス変更・削除・スケジュール（毎日 HH:MM / N分ごと）・手動ボタン・**受信 Webhook URL**。ステップ: 絞り込み・レコード更新/作成（別アプリへも）・コメント・通知・**HTTP リクエスト**（Slack/Teams/外部API）・**AI**・プロセスを進める・件数集計。`{{record.項目}}` `{{steps.1.text}}` などの変数、テンプレート6種、**実行履歴（各ステップの入出力・所要時間・エラー、Prefect 風タイムライン）**、テスト実行。**ステップごとの実行条件・再試行（回数/間隔）・実行モード（single/parallel）**、**シークレット（`{{secrets.名前}}`、履歴では伏せ字）**、失敗時の通知、**履歴からの再実行**。自動化の連鎖ループ防止、作成者の権限で実行 |
+| AI | ✅ OpenAI 互換（OpenAI・Ollama・LM Studio・vLLM 等）/ Anthropic（Claude）を組織ごとに設定。**説明文からアプリを自動設計**、**自然文で検索（「今月の高額で未完了」→ 絞り込み条件）**、自動化の AI ステップ（要約・分類・下書き → 項目に保存）。ローカルの Ollama ならデータは外部に出ない。**AI アシスタント**（右下ボタン / Ctrl+J）がツールを使って検索・集計・登録・更新（操作内容を表示、本人の権限で実行）。**AI ログ**（用途・モデル・所要時間・失敗） |
+| AI エージェント連携 | ✅ **MCP サーバー**（`/api/mcp`、Streamable HTTP）。Claude Code / Claude Desktop / Cursor / VS Code / Dify / n8n から 13 ツール（アプリ構造の取得、レコード検索・登録・更新・削除、承認フロー、コメント、集計、アプリ作成、自動化の実行）。設定スニペットを画面で生成。`/api/llms.txt`（AI 向けガイド）。**公式 MCP SDK クライアントで CI 検証** |
+| 管理コンソール | ✅ 利用状況（レコード・アプリ・メンバー・容量）、14日間の登録推移、自動化の成功/失敗と最近の失敗、Webhook 失敗・配信待ちの警告、シークレット、AI 設定（接続テスト付き）、AI ログ、システム情報。レコードの**変更履歴から1クリックで取り消し** |
 | API | ✅ **OpenAPI 3.1 仕様**（`/api/openapi.json`）、API・連携ページ（トークン発行、curl 例） |
 | 6.9 その他 | ✅ サイドバー（アプリ一覧）、**Ctrl+K の検索・移動パレット**、キーボードショートカット（`?` で一覧）、トースト通知・確認ダイアログ、詳細画面の前後移動、ダーク/ライト/自動テーマ切替、スマホではドロワーメニュー、日本語UI |
 | 7.1 性能 | 読み取り接続プール、アプリ別の自動式インデックス、FTS5 trigram 全文検索、複数値索引表、応答圧縮。要件（一覧2秒・保存1秒）に対し実測 10ms / 3ms |
@@ -118,7 +118,7 @@ frontend/src/
   components/    フィールド入力/表示、フィルタ、レコードフォーム、共通UI
   templates.ts   アプリテンプレート
 docs/            アーキテクチャと移行計画、ベンチマーク
-tools/           bench.mjs（性能計測）/ smoke.sh（API 結合テスト）/ smoke-automation.sh（自動化・MCP・AI）/ webhook-receiver.mjs
+tools/           bench.mjs（性能計測）/ smoke.sh（API 結合テスト）/ smoke-automation.sh（自動化・MCP・AI）/ mcp-client-check.mjs（公式 MCP SDK での確認）/ webhook-receiver.mjs
 ```
 
 ## REST API（抜粋）

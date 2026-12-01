@@ -508,6 +508,30 @@ CREATE TABLE ai_settings (
     settings TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+"#,
+r#"
+CREATE TABLE secrets (
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, name)
+);
+CREATE TABLE ai_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    ok INTEGER NOT NULL,
+    error TEXT,
+    ms INTEGER NOT NULL,
+    prompt_chars INTEGER NOT NULL,
+    output_chars INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_ai_logs ON ai_logs(tenant_id, id);
 "#];
 
 /// 監査ログを書き込む（テナントDB）

@@ -58,6 +58,9 @@ pub fn router(password_auth: bool) -> Router<AppState> {
         .route("/t/{tid}/automations/{id}/run", post(crate::automation::run_now))
         .route("/t/{tid}/automation-runs", get(crate::automation::runs))
         .route("/t/{tid}/automation-runs/{run_id}", get(crate::automation::run_detail))
+        .route("/t/{tid}/automation-runs/{run_id}/rerun", post(crate::automation::rerun))
+        .route("/t/{tid}/secrets", get(crate::automation::secrets_list))
+        .route("/t/{tid}/secrets/{name}", put(crate::automation::secrets_put).delete(crate::automation::secrets_delete))
         .route("/t/{tid}/apps/{aid}/manual-automations", get(crate::automation::manual_for_app))
         .route("/hooks/{token}", post(crate::automation::receive_hook))
         // MCP・API 仕様・管理
@@ -69,6 +72,8 @@ pub fn router(password_auth: bool) -> Router<AppState> {
         .route("/t/{tid}/ai/settings", get(crate::ai::get_settings).put(crate::ai::put_settings))
         .route("/t/{tid}/ai/test", post(crate::ai::test))
         .route("/t/{tid}/ai/generate-app", post(crate::ai::generate_app))
+        .route("/t/{tid}/ai/chat", post(crate::ai::chat))
+        .route("/t/{tid}/ai/logs", get(crate::ai::logs))
         .route("/t/{tid}/apps/{aid}/ai/query", post(crate::ai::nl_query))
         // ビュー
         .route("/t/{tid}/apps/{aid}/views", get(views::list).post(views::create))
@@ -81,6 +86,7 @@ pub fn router(password_auth: bool) -> Router<AppState> {
         .route("/t/{tid}/apps/{aid}/records/{rid}/actions", post(records::run_action))
         .route("/t/{tid}/apps/{aid}/records/{rid}/comments", get(records::list_comments).post(records::add_comment))
         .route("/t/{tid}/apps/{aid}/records/{rid}/history", get(records::history))
+        .route("/t/{tid}/apps/{aid}/records/{rid}/history/{hid}/revert", post(records::revert))
         .route("/t/{tid}/apps/{aid}/aggregate", get(records::aggregate))
         .route("/t/{tid}/apps/{aid}/export.csv", get(csv_io::export))
         .route("/t/{tid}/apps/{aid}/import", post(csv_io::import))

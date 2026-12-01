@@ -47,6 +47,10 @@ jobs:
             ./backend/target/release/genba-os > $RUNNER_TEMP/server2.log 2>&1 &
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8081/api/health && break; sleep 1; done
           GENBA_URL=http://127.0.0.1:8081 bash tools/smoke-automation.sh
+      - name: MCP check with the official SDK client
+        run: |
+          npm i --no-save --no-audit --no-fund --prefix $RUNNER_TEMP/mcp-sdk @modelcontextprotocol/sdk@1.32.2
+          MCP_SDK_DIR=$RUNNER_TEMP/mcp-sdk/node_modules GENBA_URL=http://127.0.0.1:8081 node tools/mcp-client-check.mjs
       - name: Benchmark (20k records)
         run: node tools/bench.mjs --records 20000 --iterations 10
       - name: Server log

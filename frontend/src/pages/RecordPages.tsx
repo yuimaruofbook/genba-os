@@ -287,7 +287,17 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
         </div>
         <aside className="detail-side panel">
           <Tabs<'comments' | 'history'> tabs={[['comments', 'コメント'], ['history', '変更履歴']]} value={side} onChange={setSide} />
-          {side === 'comments' ? <Comments aid={aid} rid={rid} /> : <History app={app} aid={aid} rid={rid} key={reloadKey} />}
+          {side === 'comments' ? <Comments aid={aid} rid={rid} /> : <History
+              app={app}
+              aid={aid}
+              rid={rid}
+              key={reloadKey}
+              canEdit={!!d.perms.edit}
+              onChanged={() => {
+                load().catch(() => {})
+                setReloadKey((k) => k + 1)
+              }}
+            />}
         </aside>
       </div>
     </div>
@@ -364,8 +374,19 @@ function Comments({ aid, rid }: { aid: number; rid: number }) {
   )
 }
 
-function History({ app, aid, rid }: { app: AppDef; aid: number; rid: number }) {
+function History({ app, aid, rid, canEdit, onChanged }: { app: AppDef; aid: number; rid: number; canEdit: boolean; onChanged: () => void }) {
   const { tid, userName } = useTenant()
+  const revert = async (h: HistoryItem) => {
+    const n = Object.keys(h.detail.changes ?? {}).length
+    if (!(await confirmDialog({ title: 'この変更を取り消しますか？', message: `${n}個の項目を変更前の値に戻します。取り消しも変更履歴に残ります。`, confirmLabel: '取り消す' }))) return
+    try {
+      await post(`/t/${tid}/apps/${aid}/records/${rid}/history/${h.id}/revert`)
+      toast.success('変更を取り消しました')
+      onChanged()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
+  }
   const [list, setList] = useState<HistoryItem[] | null>(null)
   useEffect(() => {
     get(`/t/${tid}/apps/${aid}/records/${rid}/history`)
@@ -388,8 +409,16 @@ function History({ app, aid, rid }: { app: AppDef; aid: number; rid: number }) {
     <ul className="history">
       {list.map((h) => (
         <li key={h.id}>
-          <div className="small">
-            <b>{userName(h.user_id)}</b> <span className="muted">{fmtDateTime(h.created_at)}</span>
+          <div className="small row tight">
+            <span className="grow">
+              <b>{userName(h.user_id)}</b> <span className="muted">{fmtDateTime(h.created_at)}</span>
+              {h.detail?.via && <span className="tag">自動化: {h.detail.via}</span>}
+            </span>
+            {canEdit && h.action === 'update' && (
+              <button className="link-btn small" onClick={() => revert(h)} title="この変更の前の値に戻す">
+                取り消す
+              </button>
+            )}
           </div>
           {h.action === 'create' && <div>レコードを作成しました</div>}
           {h.action === 'status' && (

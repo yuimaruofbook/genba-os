@@ -3,6 +3,7 @@ import { post } from './api'
 import { Icon } from './components/icons'
 import { Loading, Modal } from './components/ui'
 import { ConfirmHost, ToastHost } from './feedback'
+import { Assistant } from './components/Assistant'
 import { isTyping } from './keys'
 import { Admin } from './pages/Admin'
 import { AppEditor } from './pages/AppEditor'
@@ -93,8 +94,9 @@ function TenantRoutes({ sub, query }: { sub: string; query: URLSearchParams }) {
 
 function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
   const { me, setMe, noLogin } = useSession()
-  const { tid, unread, apps, isAdmin } = useTenant()
+  const { tid, unread, apps, isAdmin, aiEnabled } = useTenant()
   const [drawer, setDrawer] = useState(false)
+  const [assistant, setAssistant] = useState(false)
   const [palette, setPalette] = useState(false)
   const [help, setHelp] = useState(false)
   const [menu, setMenu] = useState(false)
@@ -112,6 +114,9 @@ function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setPalette((p) => !p)
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'j') {
+        e.preventDefault()
+        setAssistant((a) => !a)
       } else if (e.key === '?' && !isTyping(e)) {
         setHelp(true)
       }
@@ -261,7 +266,21 @@ function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
         </header>
         <main className="main">{children}</main>
       </div>
-      {palette && <CommandPalette onClose={() => setPalette(false)} onTheme={cycleTheme} onHelp={() => setHelp(true)} activeApp={activeApp} />}
+      {palette && (
+        <CommandPalette
+          onClose={() => setPalette(false)}
+          onTheme={cycleTheme}
+          onHelp={() => setHelp(true)}
+          onAssistant={aiEnabled ? () => setAssistant(true) : undefined}
+          activeApp={activeApp}
+        />
+      )}
+      {aiEnabled && !assistant && (
+        <button className="assistant-fab" onClick={() => setAssistant(true)} aria-label="AI アシスタントを開く" title="AI アシスタント（Ctrl+J）">
+          <Icon name="sparkles" size={20} />
+        </button>
+      )}
+      {assistant && (aiEnabled ? <Assistant onClose={() => setAssistant(false)} /> : <AssistantOff onClose={() => setAssistant(false)} isAdmin={isAdmin} tid={tid} />)}
       {help && <ShortcutHelp onClose={() => setHelp(false)} />}
     </div>
   )
@@ -275,7 +294,43 @@ interface Cmd {
   run: () => void
 }
 
-function CommandPalette({ onClose, onTheme, onHelp, activeApp }: { onClose: () => void; onTheme: () => void; onHelp: () => void; activeApp?: string }) {
+function AssistantOff({ onClose, isAdmin, tid }: { onClose: () => void; isAdmin: boolean; tid: string }) {
+  return (
+    <aside className="assistant" role="dialog" aria-label="AI アシスタント">
+      <header className="assistant-head">
+        <Icon name="sparkles" size={18} />
+        <b className="grow">AI アシスタント</b>
+        <button className="icon-btn" onClick={onClose} aria-label="閉じる">
+          <Icon name="x" size={16} />
+        </button>
+      </header>
+      <div className="assistant-body">
+        <p className="muted">AI 連携が設定されていません。</p>
+        {isAdmin ? (
+          <a className="btn primary" href={`#/t/${tid}/admin?tab=ai`} onClick={onClose}>
+            AI 設定を開く
+          </a>
+        ) : (
+          <p className="muted small">組織の管理者に AI 設定を依頼してください。</p>
+        )}
+      </div>
+    </aside>
+  )
+}
+
+function CommandPalette({
+  onClose,
+  onTheme,
+  onHelp,
+  onAssistant,
+  activeApp,
+}: {
+  onClose: () => void
+  onTheme: () => void
+  onHelp: () => void
+  onAssistant?: () => void
+  activeApp?: string
+}) {
   const { tid, apps } = useTenant()
   const [q, setQ] = useState('')
   const [sel, setSel] = useState(0)
@@ -302,9 +357,10 @@ function CommandPalette({ onClose, onTheme, onHelp, activeApp }: { onClose: () =
       { id: 'theme', label: 'テーマを切り替え（自動 / ライト / ダーク）', icon: <Icon name="moon" />, run: onTheme },
       { id: 'help', label: 'ショートカット一覧', icon: <Icon name="keyboard" />, run: onHelp },
     )
+    if (onAssistant) base.unshift({ id: 'assistant', label: 'AI アシスタントに聞く', hint: 'Ctrl+J', icon: <Icon name="sparkles" />, run: onAssistant })
     const k = q.trim().toLowerCase()
     return k ? base.filter((c) => c.id === 'search-rec' || c.label.toLowerCase().includes(k)) : base
-  }, [apps, tid, q, activeApp, onTheme, onHelp])
+  }, [apps, tid, q, activeApp, onTheme, onHelp, onAssistant])
 
   useEffect(() => setSel(0), [q])
   useEffect(() => {
