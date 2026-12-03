@@ -210,6 +210,10 @@ pub fn tools() -> Value {
         {"name": "create_app", "title": "アプリ作成", "description": "新しい業務アプリを作る。fields は [{code, label, type, required?, options?, unit?, expression?, width?}]。type: text textarea number date datetime radio checkbox dropdown user file calc section",
          "inputSchema": obj(json!({"name": {"type": "string"}, "description": {"type": "string"}, "icon": {"type": "string"}, "fields": {"type": "array", "items": {"type": "object"}}}), &["name", "fields"])},
         {"name": "list_automations", "title": "自動化一覧", "description": "自動化（ワークフロー）の一覧と直近の実行状況", "inputSchema": obj(json!({"app_id": {"type": "integer"}}), &[]), "annotations": ro},
+        {"name": "list_connections", "title": "外部連携の一覧", "description": "組織が登録した外部サービス（Chatwork・LINE・Slack・kintone・Backlog・freee などの API / MCP サーバー）のうち、AI からの利用が許可されたものと、その操作（操作 ID・パラメーター / ツール名・入力スキーマ）を返す",
+         "inputSchema": obj(json!({}), &[]), "annotations": ro},
+        {"name": "call_connection", "title": "外部連携を実行", "description": "登録済みの外部サービスの操作を実行する（例: Chatwork に投稿、LINE に送信、郵便番号から住所を取得、外部 MCP サーバーのツール）。operation は list_connections の operations[].id、arguments はそのパラメーター",
+         "inputSchema": obj(json!({"connection_id": {"type": "integer"}, "operation": {"type": "string"}, "arguments": {"type": "object"}}), &["connection_id", "operation"])},
         {"name": "run_automation", "title": "自動化を実行", "description": "自動化を今すぐ実行し、各ステップの結果を返す",
          "inputSchema": obj(json!({"automation_id": {"type": "integer"}, "record_id": {"type": "integer"}, "body": {"type": "object"}}), &["automation_id"])},
     ])
@@ -317,6 +321,8 @@ pub async fn call_tool(st: &AppState, ctx: &TenantCtx, name: &str, a: &Value) ->
             let body = from(json!({"record_id": a["record_id"], "body": a["body"]}))?;
             automation::run_now(State(st.clone()), ctx.dup(), Path((tid, id)), Some(Json(body))).await.map_err(e)?.0
         }
+        "list_connections" => crate::integrations::agent_list(ctx).await?,
+        "call_connection" => crate::integrations::agent_call(st, ctx, a).await?,
         _ => return Err(format!("未対応のツールです: {name}")),
     })
 }

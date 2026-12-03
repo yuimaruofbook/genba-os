@@ -499,6 +499,8 @@ pub fn eval_condition(app: &AppRow, values: &Map<String, Value>, status: Option<
         values.get(&c.field).cloned().unwrap_or(Value::Null)
     };
     let is_num = app.field(&c.field).map(|f| f.is_number()).unwrap_or(false);
+    // 日付の動的な値（$today / $today+3 / $now）は、一覧の絞り込みと同じく実際の値にしてから比べる
+    let c = &Condition { value: match c.value.as_str() { Some(s) if s.starts_with("$today") || s == "$now" => crate::routes::records::resolve_dynamic(&c.value, ""), _ => c.value.clone() }, ..c.clone() };
     let target_text = value_text(&c.value);
     match c.op.as_str() {
         "empty" => is_empty_value(&v),

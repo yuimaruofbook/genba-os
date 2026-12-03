@@ -532,6 +532,26 @@ CREATE TABLE ai_logs (
     created_at TEXT NOT NULL
 );
 CREATE INDEX idx_ai_logs ON ai_logs(tenant_id, id);
+"#,
+r#"
+-- 外部連携（コネクション）: 認証情報は secrets 列にだけ保存し、API では返さない
+CREATE TABLE connections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    connector TEXT NOT NULL,
+    config TEXT NOT NULL DEFAULT '{}',
+    secrets TEXT NOT NULL DEFAULT '{}',
+    allow_agents INTEGER NOT NULL DEFAULT 0,
+    tools TEXT,
+    last_test_at TEXT,
+    last_test_ok INTEGER,
+    last_error TEXT,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_connections ON connections(tenant_id, id);
 "#];
 
 /// 監査ログを書き込む（テナントDB）

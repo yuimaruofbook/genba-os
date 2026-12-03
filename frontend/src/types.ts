@@ -209,6 +209,8 @@ export interface Step {
   retries?: number
   retry_delay?: number
   when?: Condition[]
+  /** 一時的に無効化（設定は残して実行時に飛ばす） */
+  disabled?: boolean
 }
 
 export interface Automation {
@@ -259,4 +261,74 @@ export interface RunLog {
   duration_ms: number | null
   error: string | null
   steps?: StepLog[]
+}
+
+// ============================================================ 外部連携
+
+export interface ConnectorField {
+  key: string
+  label: string
+  secret: boolean
+  required: boolean
+  /** text | url | host | lines */
+  kind: string
+  placeholder: string
+  help: string
+}
+
+export interface ConnectorParam {
+  key: string
+  label: string
+  required: boolean
+  /** text | textarea | json | select | date | date_unix */
+  type: string
+  placeholder?: string
+  default?: string
+  options?: string[]
+}
+
+export interface ConnectorDef {
+  id: string
+  name: string
+  category: string
+  kind: 'api' | 'mcp'
+  transport?: 'http' | 'stdio'
+  icon: string
+  desc: string
+  pricing: string
+  docs: string
+  setup?: string
+  fields: ConnectorField[]
+  actions?: { id: string; label: string; params: ConnectorParam[]; readonly?: boolean }[]
+}
+
+export interface ConnectionOp {
+  id: string
+  label: string
+  desc?: string
+  /** API コネクタの操作 */
+  params?: ConnectorParam[]
+  /** MCP ツールの入力スキーマ */
+  input_schema?: any
+  readonly: boolean
+}
+
+export interface Connection {
+  id: number
+  name: string
+  connector: string
+  connector_name: string
+  kind: 'api' | 'mcp'
+  transport: 'http' | 'stdio' | null
+  icon: string
+  config: Record<string, string>
+  secrets_set: string[]
+  allow_agents: boolean
+  operations: ConnectionOp[]
+  last_test_at: string | null
+  last_test_ok: boolean | null
+  last_error: string | null
+  created_by: string
+  created_at: string
+  updated_at: string
 }

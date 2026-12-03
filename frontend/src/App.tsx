@@ -9,6 +9,7 @@ import { Admin } from './pages/Admin'
 import { AppEditor } from './pages/AppEditor'
 import { AutomationEditor, AutomationList } from './pages/Automations'
 import { Developer } from './pages/Developer'
+import { Integrations } from './pages/Integrations'
 import { AppNew } from './pages/AppNew'
 import { ForgotPassword, Login, ResetPassword, Signup } from './pages/Auth'
 import { Home } from './pages/Home'
@@ -83,6 +84,7 @@ function TenantRoutes({ sub, query }: { sub: string; query: URLSearchParams }) {
   if ((m = match('/automations/:id', sub))) return <AutomationEditor key={m.id} id={Number(m.id)} query={query} />
   if (sub === '/admin') return <Admin query={query} />
   if (sub === '/developer') return <Developer />
+  if (sub === '/integrations') return <Integrations />
   if ((m = match('/apps/:aid', sub))) return <RecordList key={m.aid + query.toString()} aid={Number(m.aid)} query={query} />
   if ((m = match('/apps/:aid/settings', sub))) return <AppEditor key={m.aid} aid={Number(m.aid)} />
   if ((m = match('/apps/:aid/records/new', sub)))
@@ -151,6 +153,9 @@ function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
       </a>
       <a href={`#/t/${tid}/automations`} className={'side-link' + (sub.startsWith('/automations') ? ' active' : '')}>
         <Icon name="zap" /> 自動化
+      </a>
+      <a href={`#/t/${tid}/integrations`} className={'side-link' + (sub === '/integrations' ? ' active' : '')}>
+        <Icon name="plug" /> 外部連携
       </a>
       <a href={`#/t/${tid}/developer`} className={'side-link' + (sub === '/developer' ? ' active' : '')}>
         <Icon name="link" /> API・連携
@@ -350,6 +355,7 @@ function CommandPalette({
       { id: 'notif', label: '通知', icon: <Icon name="bell" />, run: go(`/t/${tid}/notifications`) },
       { id: 'org', label: '組織・メンバー', icon: <Icon name="users" />, run: go(`/t/${tid}/org`) },
       { id: 'automations', label: '自動化', icon: <Icon name="zap" />, run: go(`/t/${tid}/automations`) },
+      { id: 'integrations', label: '外部連携（Chatwork・LINE・kintone・MCP など）', icon: <Icon name="plug" />, run: go(`/t/${tid}/integrations`) },
       { id: 'developer', label: 'API・連携（MCP / REST）', icon: <Icon name="link" />, run: go(`/t/${tid}/developer`) },
       { id: 'admin', label: '管理コンソール', icon: <Icon name="settings" />, run: go(`/t/${tid}/admin`) },
       { id: 'account', label: 'アカウント設定', icon: <Icon name="user" />, run: go(`/t/${tid}/account`) },

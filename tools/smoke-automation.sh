@@ -151,6 +151,69 @@ TOK=$(req POST /t/$T/tokens '{"name":"mcp"}' | jq -r .token)
 check "mcp with bearer token" "$(curl -s -X POST -H "Authorization: Bearer $TOK" -H 'content-type: application/json' --data-binary '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_apps","arguments":{}}}' "$B/mcp" | jq '.result.structuredContent.apps|length >= 2')" true
 check "mcp bad token 401" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Authorization: Bearer gos_nope' -H 'content-type: application/json' --data-binary '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$B/mcp")" 401
 
+# ---------- 条件の動的な日付（$today±N） ----------
+r=$(req POST /t/$T/automations '{"app_id":'$A',"name":"日付条件","trigger":{"type":"manual"},"steps":[{"type":"filter","config":{"conditions":[{"field":"handled_on","op":"gte","value":"$today-1"},{"field":"handled_on","op":"lte","value":"$today+1"}]}},{"type":"add_comment","config":{"body":"今日の前後1日"}}]}')
+DA=$(echo "$r" | jq -r .id)
+check "filter with \$today±N (match)" "$(req POST /t/$T/automations/$DA/run '{"record_id":'$R1'}' | jq -r .status)" success
+check "filter with \$today±N (no date → skip)" "$(req POST /t/$T/automations/$DA/run '{"record_id":'$R2'}' | jq -r .status)" skipped
+
+# ---------- 外部連携（コネクション: API コネクタ・外部 MCP サーバー） ----------
+r=$(req GET /t/$T/integrations/catalog)
+check "catalog" "$(echo "$r" | jq '.connectors|length >= 20')" true
+check "stdio allowed in no-login mode" "$(echo "$r" | jq -r .stdio_allowed)" true
+# 自分自身の MCP サーバーに Streamable HTTP でつなぐ
+r=$(req POST /t/$T/connections '{"name":"自分自身","connector":"mcp_http","config":{"url":"'$B'/mcp"},"allow_agents":true}')
+CM=$(echo "$r" | jq -r .id); check "create mcp_http connection" "$(st)" 200
+r=$(req POST /t/$T/connections/$CM/test)
+check "mcp_http test" "$(echo "$r" | jq -r .ok)" true
+check "mcp_http tools cached" "$(echo "$r" | jq '.connection.operations|length >= 12')" true
+r=$(req POST /t/$T/connections/$CM/call '{"op":"list_apps","args":{}}')
+check "mcp_http call list_apps" "$(echo "$r" | jq '.result.json.apps|length >= 2')" true
+# stdio（コマンド起動）の MCP サーバー
+ECHO_JS=$(cd "$HERE" && (pwd -W 2>/dev/null || pwd))/mcp-stdio-echo.mjs
+r=$(req POST /t/$T/connections "$(jq -nc --arg js "$ECHO_JS" '{name:"echo",connector:"mcp_stdio",config:{command:"node",args:$js},secrets:{env:"ECHO_PREFIX=himitsu-value-123"}}')")
+CS2=$(echo "$r" | jq -r .id); check "create stdio connection" "$(st)" 200
+check "masked value not returned" "$(req GET /t/$T/connections | grep -c himitsu)" 0
+r=$(req POST /t/$T/connections/$CS2/test)
+check "stdio test" "$(echo "$r" | jq -r .ok)" true
+check "stdio tools" "$(echo "$r" | jq '.connection.operations|length')" 4
+check "stdio call add (structured)" "$(req POST /t/$T/connections/$CS2/call '{"op":"add","args":{"a":2,"b":3}}' | jq -r .result.json.sum)" 5
+check "stdio masked in output" "$(req POST /t/$T/connections/$CS2/call '{"op":"env","args":{}}' | jq -r .result.text)" "****"
+check "stdio tool error" "$(req POST /t/$T/connections/$CS2/call '{"op":"fail","args":{}}' | jq -r .ok)" false
+# 汎用 REST（認証ヘッダーは伏せ字で保存）
+r=$(req POST /t/$T/connections '{"name":"自社API","connector":"rest","config":{"base_url":"'$B'","auth_header":"X-Api-Key"},"secrets":{"auth_value":"rest-key-999"}}')
+CR=$(echo "$r" | jq -r .id)
+check "rest secrets_set" "$(echo "$r" | jq -r '.secrets_set[0]')" auth_value
+check "rest call" "$(req POST /t/$T/connections/$CR/call '{"op":"request","args":{"method":"GET","path":"/health"}}' | jq -r .result.body)" ok
+check "rest refuses other host" "$(req POST /t/$T/connections/$CR/call '{"op":"request","args":{"method":"GET","path":"@other.example/x"}}' | jq -r .ok)" false
+req POST /t/$T/connections '{"name":"x","connector":"chatwork"}' >/dev/null
+check "required field enforced" "$(st)" 400
+# 自動化の「外部サービス連携」ステップ
+r=$(req POST /t/$T/automations '{"app_id":'$A2',"name":"外部連携で足し算","trigger":{"type":"webhook"},"steps":[
+  {"type":"connector","config":{"connection_id":'$CS2',"op":"add","args":{"a":"{{trigger.body.a}}","b":40}}},
+  {"type":"create_record","config":{"values":{"title":"合計 {{steps.1.json.sum}}"}}}]}')
+CA=$(echo "$r" | jq -r .id); check "create connector automation" "$(st)" 200
+r=$(req POST /t/$T/automations/$CA/run '{"body":{"a":2}}')
+check "connector step success" "$(echo "$r" | jq -r .status)" success
+check "connector step output" "$(echo "$r" | jq -r '.steps[0].output.json.sum')" 42
+req POST /t/$T/automations '{"app_id":'$A2',"name":"x","trigger":{"type":"manual"},"steps":[{"type":"connector","config":{"op":"add"}}]}' >/dev/null
+check "connector step needs connection" "$(st)" 400
+# MCP（AI エージェント）から: AI 利用を許可したものだけ
+r=$(mcp '{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"list_connections","arguments":{}}}')
+check "mcp list_connections (allowed only)" "$(echo "$r" | jq -c '[.result.structuredContent.connections[].name]')" '["自分自身"]'
+r=$(mcp '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"call_connection","arguments":{"connection_id":'$CS2',"operation":"echo","arguments":{"text":"x"}}}}')
+check "mcp call_connection refused without permission" "$(echo "$r" | jq -r .result.isError)" true
+r=$(mcp '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"call_connection","arguments":{"connection_id":'$CM',"operation":"describe_app","arguments":{"app_id":'$A'}}}}')
+check "mcp call_connection" "$(echo "$r" | jq -r .result.structuredContent.json.name)" "問い合わせ"
+req DELETE /t/$T/connections/$CR >/dev/null; check "delete connection" "$(st)" 200
+# 公開 API（インターネット接続が必要なので任意）
+if [ -n "$SMOKE_INTERNET" ]; then
+  CZ=$(req POST /t/$T/connections '{"name":"郵便番号","connector":"zipcode"}' | jq -r .id)
+  check "zipcode" "$(req POST /t/$T/connections/$CZ/call '{"op":"lookup","args":{"zipcode":"100-0001"}}' | jq -r .result.address)" "東京都千代田区千代田"
+  CH=$(req POST /t/$T/connections '{"name":"祝日","connector":"holidays"}' | jq -r .id)
+  check "holiday" "$(req POST /t/$T/connections/$CH/call '{"op":"check","args":{"date":"2026-01-01"}}' | jq -r .result.name)" "元日"
+fi
+
 # ---------- API 仕様・管理 ----------
 check "openapi" "$(curl -s "$B/openapi.json" | jq -r .openapi)" "3.1.0"
 check "llms.txt" "$(curl -s "$B/llms.txt" | grep -c '/api/mcp')" 2

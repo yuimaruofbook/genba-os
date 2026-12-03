@@ -291,6 +291,7 @@ pub async fn nl_query(
 /// アシスタントが使えるツール（MCP と同じ実装。削除と自動化の実行は対象外）
 const ASSISTANT_TOOLS: &[&str] = &[
     "list_apps", "describe_app", "search_records", "get_record", "aggregate", "create_record", "update_record", "add_comment", "run_process_action",
+    "list_connections", "call_connection",
 ];
 
 #[derive(Deserialize)]

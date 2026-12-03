@@ -63,6 +63,12 @@ pub fn router(password_auth: bool) -> Router<AppState> {
         .route("/t/{tid}/secrets/{name}", put(crate::automation::secrets_put).delete(crate::automation::secrets_delete))
         .route("/t/{tid}/apps/{aid}/manual-automations", get(crate::automation::manual_for_app))
         .route("/hooks/{token}", post(crate::automation::receive_hook))
+        // 外部連携（コネクション: API コネクタ・外部 MCP サーバー）
+        .route("/t/{tid}/integrations/catalog", get(crate::integrations::catalog_api))
+        .route("/t/{tid}/connections", get(crate::integrations::list).post(crate::integrations::create))
+        .route("/t/{tid}/connections/{id}", get(crate::integrations::get_one).put(crate::integrations::update).delete(crate::integrations::delete))
+        .route("/t/{tid}/connections/{id}/test", post(crate::integrations::test))
+        .route("/t/{tid}/connections/{id}/call", post(crate::integrations::call))
         // MCP・API 仕様・管理
         .route("/mcp", post(crate::mcp::handle).get(crate::mcp::get_stream))
         .route("/openapi.json", get(crate::openapi::openapi))

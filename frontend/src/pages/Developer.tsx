@@ -141,6 +141,22 @@ export function Developer() {
 
       <section className="panel stack">
         <h2>
+          <Icon name="plug" size={18} /> 現場OS から外部サービスを使う
+        </h2>
+        <p className="small">
+          逆方向の連携です。Chatwork・LINE・Slack・Teams・Google Chat・kintone・Backlog・Notion・GitHub・Google スプレッドシート、郵便番号・祝日・インボイス登録番号などの無料 API、
+          freee・kintone・Backlog などの公式 MCP サーバーを登録すると、自動化のステップや AI アシスタントから呼び出せます。登録した連携先は、上の MCP の <code>list_connections</code> /{' '}
+          <code>call_connection</code> で外部の AI エージェントからも使えます（「AI からの利用を許可」したものだけ）。
+        </p>
+        <div>
+          <a className="btn" href={`#/t/${tid}/integrations`}>
+            <Icon name="plug" size={15} /> 外部連携を開く
+          </a>
+        </div>
+      </section>
+
+      <section className="panel stack">
+        <h2>
           <Icon name="lock" size={18} /> API トークン
         </h2>
         <p className="small muted">トークンはこの組織専用で、発行した人の権限で動きます。漏れた場合はすぐ削除してください。</p>

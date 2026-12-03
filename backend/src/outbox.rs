@@ -289,7 +289,7 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn resolve_safe(url: &reqwest::Url, allow_private: bool) -> Result<SocketAddr, String> {
+pub(crate) async fn resolve_safe(url: &reqwest::Url, allow_private: bool) -> Result<SocketAddr, String> {
     let host = url.host_str().ok_or("URL にホストがありません")?;
     let port = url.port_or_known_default().ok_or("ポートが不明です")?;
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))

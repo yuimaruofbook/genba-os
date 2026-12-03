@@ -42,6 +42,13 @@ const EPS: &[Ep] = &[
     Ep("get", "/t/{tid}/secrets", "自動化", "シークレット一覧（値は伏せ字、管理者）", None),
     Ep("put", "/t/{tid}/secrets/{name}", "自動化", "シークレットを保存（value、管理者）", None),
     Ep("delete", "/t/{tid}/secrets/{name}", "自動化", "シークレットを削除（管理者）", None),
+    Ep("get", "/t/{tid}/integrations/catalog", "外部連携", "連携できるサービスの一覧（API コネクタ・MCP サーバー）", None),
+    Ep("get", "/t/{tid}/connections", "外部連携", "登録済みの連携先（認証情報は返さない）", None),
+    Ep("post", "/t/{tid}/connections", "外部連携", "連携先を登録（name, connector, config, secrets, allow_agents。管理者）", None),
+    Ep("put", "/t/{tid}/connections/{id}", "外部連携", "連携先を更新（secrets の空文字は変更なし。管理者）", None),
+    Ep("delete", "/t/{tid}/connections/{id}", "外部連携", "連携先を削除（管理者）", None),
+    Ep("post", "/t/{tid}/connections/{id}/test", "外部連携", "接続テスト（MCP はツール一覧を取得。管理者）", None),
+    Ep("post", "/t/{tid}/connections/{id}/call", "外部連携", "操作を試し実行（op, args。管理者）", None),
     Ep("post", "/hooks/{token}", "自動化", "受信 Webhook（認証不要、トークン付き URL）", None),
     Ep("post", "/t/{tid}/ai/generate-app", "AI", "説明文からアプリ定義を生成", None),
     Ep("post", "/t/{tid}/apps/{aid}/ai/query", "AI", "自然文を絞り込み条件に変換", None),
@@ -124,6 +131,8 @@ pub async fn llms_txt(State(st): State<AppState>) -> impl IntoResponse {
 1. list_apps → describe_app で項目コードを確認
 2. search_records で探す / create_record で登録 / update_record で更新
 3. 承認フローは get_record で actions を見て run_process_action
+4. 外部サービス（Chatwork・LINE・Slack・Teams・kintone・Backlog・freee など）は list_connections → call_connection。
+   組織の管理者が「外部連携」で登録し、AI からの利用を許可したものだけが使える（認証情報は AI に渡らない）
 
 ## 自動化（ワークフロー）
 - トリガー: {triggers}

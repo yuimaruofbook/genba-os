@@ -1,3 +1,4 @@
+#![recursion_limit = "512"]
 mod admin;
 mod ai;
 mod auth;
@@ -5,6 +6,7 @@ mod automation;
 mod calc;
 mod db;
 mod error;
+mod integrations;
 mod mcp;
 mod model;
 mod openapi;
@@ -61,6 +63,9 @@ pub struct Config {
     pub mail_from: String,
     /// 自己ホスト時に社内ネットワーク宛ての Webhook を許可する
     pub webhook_allow_private: bool,
+    /// 外部 MCP サーバーをこの PC のコマンドとして起動（stdio）してよいか。
+    /// 既定はログインなしモード（このPC専用）のときだけ許可。サーバー運用では GENBA_MCP_ALLOW_STDIO=true で明示的に許可する
+    pub mcp_allow_stdio: bool,
 }
 
 impl Config {
@@ -96,6 +101,7 @@ impl Config {
             mail_api_key: env("GENBA_MAIL_API_KEY").unwrap_or_default(),
             mail_from: env("GENBA_MAIL_FROM").unwrap_or_else(|| "現場OS <noreply@example.com>".into()),
             webhook_allow_private: truthy(env("GENBA_WEBHOOK_ALLOW_PRIVATE"), false),
+            mcp_allow_stdio: truthy(env("GENBA_MCP_ALLOW_STDIO"), !matches!(env("GENBA_AUTH").as_deref(), Some("password"))),
         }
     }
 }
@@ -106,6 +112,8 @@ pub struct Inner {
     /// ログイン試行回数（メール単位の簡易レート制限）
     pub login_attempts: Mutex<HashMap<String, (u32, Instant)>>,
     pub kicker: outbox::Kicker,
+    /// 起動中の stdio MCP サーバー（コネクションごとに使い回す）
+    pub mcp_pool: integrations::McpPool,
 }
 
 #[derive(Clone)]
@@ -176,9 +184,10 @@ async fn main() {
     let store = db::Store::open(&config.data_dir, config.db_readers, config.max_open_tenants).expect("データディレクトリを開けませんでした");
     outbox::MAIL_ENABLED.store(config.mail_mode != "off", std::sync::atomic::Ordering::Relaxed);
     let (kicker, rx) = outbox::channel();
-    let state = AppState(Arc::new(Inner { store, config: config.clone(), login_attempts: Mutex::new(HashMap::new()), kicker }));
+    let state = AppState(Arc::new(Inner { store, config: config.clone(), login_attempts: Mutex::new(HashMap::new()), kicker, mcp_pool: Default::default() }));
     outbox::spawn_worker(state.clone(), rx);
     automation::spawn_scheduler(state.clone());
+    integrations::spawn_pool_sweeper(state.clone());
 
     let mut app = Router::new().nest("/api", routes::router(config.auth_mode == "password"));
     app = match &config.static_dir {

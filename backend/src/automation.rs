@@ -5,7 +5,8 @@
 //!
 //! * トリガー: レコード作成 / 更新（特定項目の変更）/ ステータス変更 / 削除 / スケジュール / 手動ボタン / 受信 Webhook
 //! * 条件: レコードの値に対する条件（すべて満たすときだけ実行）
-//! * ステップ: 絞り込み / レコード更新 / レコード作成 / コメント / 通知 / HTTP リクエスト / AI / プロセスのアクション / 件数集計
+//! * ステップ: 絞り込み / レコード更新 / レコード作成 / コメント / 通知 / HTTP リクエスト / AI / プロセスのアクション / 件数集計 /
+//!   外部サービス連携（登録済みのコネクション: Chatwork・LINE・kintone・外部 MCP サーバーなど）
 //! * テンプレート: `{{record.amount}}` `{{trigger.body.name}}` `{{steps.2.text}}` `{{now}}` `{{today}}`
 //!
 //! レコードのイベントは業務データと同じトランザクションでアウトボックスに積み、ワーカーが実行する。
@@ -37,7 +38,7 @@ use crate::{
 
 pub const TRIGGERS: &[&str] = &["record.created", "record.updated", "record.status", "record.deleted", "schedule", "manual", "webhook"];
 pub const STEP_TYPES: &[&str] =
-    &["filter", "update_record", "create_record", "add_comment", "notify", "http_request", "ai", "run_action", "count_records"];
+    &["filter", "update_record", "create_record", "add_comment", "notify", "http_request", "ai", "run_action", "count_records", "connector"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Trigger {
@@ -83,6 +84,13 @@ pub struct Step {
     /// このステップを実行する条件（n8n の IF。満たさなければこのステップだけ飛ばす）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub when: Vec<Condition>,
+    /// 一時的に無効化（設定は残したまま実行時に飛ばす）
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -191,6 +199,9 @@ fn validate(name: &str, trigger: &Trigger, conditions: &[Condition], steps: &[St
     if steps.is_empty() || steps.len() > 30 {
         return Err("ステップを1〜30個設定してください".into());
     }
+    if steps.iter().all(|s| s.disabled) {
+        return Err("有効なステップが1つもありません".into());
+    }
     let record_less = matches!(trigger.kind.as_str(), "schedule" | "webhook" | "record.deleted");
     for (i, s) in steps.iter().enumerate() {
         let n = i + 1;
@@ -212,6 +223,9 @@ fn validate(name: &str, trigger: &Trigger, conditions: &[Condition], steps: &[St
         let needs_record = matches!(s.kind.as_str(), "update_record" | "add_comment" | "run_action" | "filter");
         if needs_record && record_less {
             return Err(format!("ステップ{n}: このトリガーには対象レコードが無いため「{}」は使えません", step_label(&s.kind)));
+        }
+        if s.disabled {
+            continue; // 無効化中のステップは設定途中でも保存できる
         }
         match s.kind.as_str() {
             "update_record" => {
@@ -259,6 +273,14 @@ fn validate(name: &str, trigger: &Trigger, conditions: &[Condition], steps: &[St
                     }
                 }
             }
+            "connector" => {
+                if cfg["connection_id"].as_i64().is_none() {
+                    return Err(format!("ステップ{n}: 連携先を選んでください"));
+                }
+                if cfg["op"].as_str().map(str::trim).unwrap_or("").is_empty() {
+                    return Err(format!("ステップ{n}: 実行する操作を選んでください"));
+                }
+            }
             "run_action" => {
                 let id = cfg["action_id"].as_str().unwrap_or("");
                 if !app.settings.workflow.actions.iter().any(|a| a.id == id) {
@@ -282,6 +304,7 @@ pub fn step_label(kind: &str) -> &'static str {
         "ai" => "AI に依頼",
         "run_action" => "プロセスを進める",
         "count_records" => "件数を数える",
+        "connector" => "外部サービス連携",
         _ => "ステップ",
     }
 }
@@ -534,6 +557,11 @@ async fn run_inner(st: &AppState, tid: &str, auto: &Auto, record_id: Option<i64>
 
     for (i, step) in auto.steps.iter().enumerate() {
         let name = if step.name.is_empty() { step_label(&step.kind).to_string() } else { step.name.clone() };
+        if step.disabled {
+            log.push(json!({"index": i + 1, "type": step.kind, "name": name, "status": "skipped", "error": "無効化中のため、このステップを飛ばしました", "ms": 0}));
+            cx["steps"].as_array_mut().unwrap().push(Value::Null);
+            continue;
+        }
         // ステップごとの実行条件（満たさなければこのステップだけ飛ばす）
         if !step.when.is_empty() {
             let rec = &cx["record"];
@@ -747,6 +775,8 @@ async fn run_step(st: &AppState, ctx: &TenantCtx, app: &AppRow, step: &Step, cx:
                     cx["record"] = flat_record(&d.0["record"]);
                     StepOut::Ok(json!({"status": d.0["record"]["status"]}))
                 }
+                // 別の自動化や人がすでにステータスを進めていた（同時に動いた）ときは失敗にしない
+                Err(AppError::Conflict(m)) => StepOut::Skip(format!("すでにステータスが変わっていたため、ここで終了しました（{m}）")),
                 Err(e) => StepOut::Err(err(e)),
             }
         }
@@ -757,6 +787,17 @@ async fn run_step(st: &AppState, ctx: &TenantCtx, app: &AppRow, step: &Step, cx:
             match records::list(ctx.dup(), Path((tid, target)), Query(p)).await {
                 Ok(d) => StepOut::Ok(json!({"count": d.0["total"]})),
                 Err(e) => StepOut::Err(err(e)),
+            }
+        }
+        "connector" => {
+            let Some(cid) = cfg["connection_id"].as_i64() else { return StepOut::Err("連携先が選ばれていません".into()) };
+            let op = cfg["op"].as_str().unwrap_or("");
+            let args = render(&cfg["args"], cx);
+            match crate::integrations::invoke(st, &ctx.db, &ctx.tid, cid, op, &args).await {
+                // 「休日なら終了」など、連携先の結果で自動化を止める
+                Ok(v) if v["_stop"].is_string() => StepOut::Skip(v["_stop"].as_str().unwrap_or("").to_string()),
+                Ok(v) => StepOut::Ok(v),
+                Err(e) => StepOut::Err(e),
             }
         }
         _ => StepOut::Err("未対応のステップです".into()),
