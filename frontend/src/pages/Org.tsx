@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { del, errorMessage, get, patch, post, put } from '../api'
 import { Avatar, ErrorBox, Loading, Modal, Tabs, UserPicker } from '../components/ui'
+import { Icon } from '../components/icons'
 import { fmtDateTime } from '../format'
 import { confirmDialog, toast } from '../feedback'
 import { navigate } from '../router'
@@ -196,7 +197,7 @@ function GroupModal({ tid, group, onClose, onSaved }: { tid: string; group: Grou
 }
 
 interface Invite {
-  token: string
+  id: string
   role: string
   expires_at: string
   max_uses: number
@@ -211,6 +212,8 @@ function Invites() {
   const [uses, setUses] = useState(10)
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState<string | null>(null)
+  // 平文トークンは発行直後の応答でしか返らないため、その場で表示する
+  const [created, setCreated] = useState<string | null>(null)
   const load = useCallback(() => {
     get(`/t/${tid}/invites`).then((r) => setList(r.invites)).catch((e) => setError(errorMessage(e)))
   }, [tid])
@@ -218,7 +221,9 @@ function Invites() {
   const link = (t: string) => `${location.origin}${location.pathname}#/invite/${t}`
   const create = async () => {
     try {
-      await post(`/t/${tid}/invites`, { role, days, max_uses: uses })
+      const r = await post(`/t/${tid}/invites`, { role, days, max_uses: uses })
+      setCreated(r.token ?? null)
+      setCopied(null)
       load()
     } catch (e) {
       setError(errorMessage(e))
@@ -261,18 +266,24 @@ function Invites() {
           </label>
           <button className="btn primary" onClick={create}>発行</button>
         </div>
+        {created && (
+          <div className="invite-row">
+            <code className="grow ellipsis">{link(created)}</code>
+            <button className="btn small" onClick={() => copy(created)}>{copied === created ? 'コピーしました' : 'コピー'}</button>
+          </div>
+        )}
+        {created && <p className="muted small">このリンクは今だけ表示されます。コピーして共有してください（一覧からは再表示できません）。</p>}
       </div>
+      <p className="muted small">発行済みの招待リンクは再表示できません。紛失した場合は無効化して再発行してください。</p>
       {list === null ? (
         <Loading />
       ) : (
         list.map((i) => (
-          <div key={i.token} className="invite-row panel">
-            <code className="grow ellipsis">{link(i.token)}</code>
-            <span className="small muted">
+          <div key={i.id} className="invite-row panel">
+            <span className="small muted grow">
               {ROLE_LABEL[i.role]} ・ {i.uses}/{i.max_uses}回 ・ {fmtDateTime(i.expires_at)}まで
             </span>
-            <button className="btn small" onClick={() => copy(i.token)}>{copied === i.token ? 'コピーしました' : 'コピー'}</button>
-            <button className="btn small ghost danger" onClick={async () => { await del(`/t/${tid}/invites/${i.token}`); load() }}>無効化</button>
+            <button className="btn small ghost danger" onClick={async () => { await del(`/t/${tid}/invites/${i.id}`); load() }}>無効化</button>
           </div>
         ))
       )}
@@ -283,21 +294,34 @@ function Invites() {
 function Audit() {
   const { tid, userName } = useTenant()
   const [logs, setLogs] = useState<any[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const [more, setMore] = useState(true)
   const load = useCallback(
-    (before?: number) =>
-      get(`/t/${tid}/audit-logs${before ? `?before=${before}` : ''}`).then((r) => {
+    async (before?: number) => {
+      if (!before) setError(null)
+      try {
+        const r = await get(`/t/${tid}/audit-logs${before ? `?before=${before}` : ''}`)
         setLogs((l) => (before ? [...(l ?? []), ...r.logs] : r.logs))
         setMore(r.logs.length === 100)
-      }),
+      } catch (e) {
+        setError(errorMessage(e))
+      }
+    },
     [tid],
   )
   useEffect(() => {
-    load().catch(() => setLogs([]))
+    load()
   }, [load])
+  if (error && !logs) return <ErrorBox error={error} onRetry={() => load()} />
   if (!logs) return <Loading />
   return (
     <div className="stack">
+      <ErrorBox error={error} onRetry={() => load()} />
+      <div className="row">
+        <a className="btn small ghost" href={`/api/t/${tid}/audit-logs.csv`}>
+          <Icon name="download" size={15} /> CSVダウンロード
+        </a>
+      </div>
       <div className="table-wrap">
         <table className="table">
           <thead>
@@ -331,9 +355,12 @@ function Audit() {
 
 function TenantSettings() {
   const { tid } = useTenant()
-  const { me, refresh } = useSession()
-  const [name, setName] = useState(me?.tenants.find((t) => t.id === tid)?.name ?? '')
+  const { me, refresh, noLogin } = useSession()
+  const tenant = me?.tenants.find((t) => t.id === tid)
+  const [name, setName] = useState(tenant?.name ?? '')
   const [error, setError] = useState<string | null>(null)
+  const [confirmName, setConfirmName] = useState('')
+  const [deletePw, setDeletePw] = useState('')
   const save = async () => {
     try {
       await patch(`/t/${tid}`, { name })
@@ -343,17 +370,50 @@ function TenantSettings() {
       setError(errorMessage(e))
     }
   }
+  const remove = async () => {
+    if (!(await confirmDialog({ title: `組織「${tenant?.name}」を削除しますか？`, message: 'すべてのデータが削除されます。元に戻せません。', confirmLabel: '削除する', danger: true }))) return
+    setError(null)
+    try {
+      await del(`/t/${tid}`, { confirm_name: confirmName, ...(noLogin ? {} : { password: deletePw }) })
+      await refresh()
+      toast.success('組織を削除しました')
+      navigate('/')
+    } catch (e) {
+      setError(errorMessage(e))
+    }
+  }
   return (
-    <div className="panel stack narrow-form">
-      <ErrorBox error={error} />
-      <label>
-        組織名
-        <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
-      </label>
-      <div>
-        <button className="btn primary" onClick={save}>保存</button>
+    <>
+      <div className="panel stack narrow-form">
+        <ErrorBox error={error} />
+        <label>
+          組織名
+          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
+        </label>
+        <div>
+          <button className="btn primary" onClick={save}>保存</button>
+        </div>
+        <p className="muted small">組織ID: <code>{tid}</code></p>
       </div>
-      <p className="muted small">組織ID: <code>{tid}</code></p>
-    </div>
+      {tenant?.role === 'owner' && (
+        <div className="danger-zone stack narrow-form">
+          <b>組織の削除</b>
+          <p className="small">組織とそのすべてのデータが削除されます。元に戻せません。</p>
+          <label>
+            確認のため組織名「{tenant.name}」を入力
+            <input value={confirmName} onChange={(e) => setConfirmName(e.target.value)} />
+          </label>
+          {!noLogin && me?.user.has_password !== false && (
+            <label>
+              パスワード
+              <input type="password" autoComplete="current-password" value={deletePw} onChange={(e) => setDeletePw(e.target.value)} />
+            </label>
+          )}
+          <div>
+            <button className="btn danger" disabled={confirmName !== tenant.name || (!noLogin && me?.user.has_password !== false && !deletePw)} onClick={remove}>組織を削除する</button>
+          </div>
+        </div>
+      )}
+    </>
   )
 }

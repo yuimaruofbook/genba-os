@@ -39,14 +39,16 @@ fn default_provider() -> String {
 
 pub async fn load_settings(ctx_db: &crate::db::Db, tid: &str) -> AppResult<AiSettings> {
     let tid = tid.to_string();
-    ctx_db
+    let mut s: AiSettings = ctx_db
         .read(move |c| {
             let v: Option<String> = c
                 .query_row("SELECT settings FROM ai_settings WHERE tenant_id = ?1", [&tid], |r| r.get(0))
                 .optional()?;
             Ok(v.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
         })
-        .await
+        .await?;
+    s.api_key = crate::secrets::decrypt_str(&s.api_key)?;
+    Ok(s)
 }
 
 fn masked(s: &AiSettings) -> Value {
@@ -63,15 +65,28 @@ fn endpoint(s: &AiSettings) -> String {
 }
 
 /// LLM の API を1回呼び、応答の JSON を返す（プロバイダーごとの URL・ヘッダーの違いを吸収）
-async fn post_llm(s: &AiSettings, body: &Value) -> Result<Value, String> {
+async fn post_llm(st: &AppState, s: &AiSettings, body: &Value) -> Result<Value, String> {
     if !s.enabled {
         return Err("AI 連携が無効です。管理 → AI 設定で有効にしてください".into());
     }
     if s.model.trim().is_empty() {
         return Err("AI のモデル名が設定されていません".into());
     }
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(180)).build().map_err(|e| e.to_string())?;
-    let mut rb = client.post(endpoint(s)).header("content-type", "application/json").body(body.to_string());
+    // Webhook / 外部連携と同じ SSRF 対策。ログインなしモードではローカルの Ollama 等を許可する
+    let allow_private = st.config.webhook_allow_private || st.config.auth_mode == "none";
+    let url = reqwest::Url::parse(&endpoint(s)).map_err(|e| format!("AI の接続先URLが不正です: {e}"))?;
+    if url.scheme() != "https" && !(allow_private && url.scheme() == "http") {
+        return Err("AI の接続先は https:// で始まる必要があります（http:// は GENBA_WEBHOOK_ALLOW_PRIVATE=true かログインなしモードのみ）".into());
+    }
+    let addr = crate::outbox::resolve_safe(&url, allow_private).await.map_err(|e| e.replace("Webhook", "AI への接続"))?;
+    let host = url.host_str().unwrap_or_default().to_string();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(180))
+        .resolve(&host, addr)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut rb = client.post(url).header("content-type", "application/json").body(body.to_string());
     rb = match s.provider.as_str() {
         "anthropic" => rb.header("x-api-key", &s.api_key).header("anthropic-version", "2023-06-01"),
         _ if !s.api_key.is_empty() => rb.bearer_auth(&s.api_key),
@@ -88,13 +103,12 @@ async fn post_llm(s: &AiSettings, body: &Value) -> Result<Value, String> {
 
 /// LLM に1回問い合わせてテキストを返す
 pub async fn complete(st: &AppState, s: &AiSettings, system: &str, prompt: &str, max_tokens: u32) -> Result<String, String> {
-    let _ = st;
     let body = match s.provider.as_str() {
         "anthropic" => json!({"model": s.model, "max_tokens": max_tokens, "system": system, "messages": [{"role": "user", "content": prompt}]}),
         _ => json!({"model": s.model, "max_tokens": max_tokens, "temperature": 0.2,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}),
     };
-    let v = post_llm(s, &body).await?;
+    let v = post_llm(st, s, &body).await?;
     let out = match s.provider.as_str() {
         "anthropic" => v["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("")),
         _ => v["choices"][0]["message"]["content"].as_str().map(String::from),
@@ -192,7 +206,11 @@ pub async fn put_settings(ctx: TenantCtx, Json(r): Json<SettingsReq>) -> AppResu
     if let Some(k) = r.api_key.filter(|k| !k.trim().is_empty()) {
         s.api_key = k.trim().to_string();
     }
-    let (tid, uid, json_s) = (ctx.tid.clone(), ctx.user.id.clone(), serde_json::to_string(&s)?);
+    let mut stored = s.clone();
+    if !stored.api_key.is_empty() {
+        stored.api_key = crate::secrets::encrypt_str(&stored.api_key)?;
+    }
+    let (tid, uid, json_s) = (ctx.tid.clone(), ctx.user.id.clone(), serde_json::to_string(&stored)?);
     ctx.db
         .call(move |c| {
             c.execute(
@@ -222,6 +240,7 @@ pub struct GenerateAppReq {
 
 /// 説明文からアプリ（フォーム定義）を生成する
 pub async fn generate_app(axum::extract::State(st): axum::extract::State<AppState>, ctx: TenantCtx, Json(r): Json<GenerateAppReq>) -> AppResult<Json<Value>> {
+    st.rate.check(&format!("ai:{}", ctx.tid), 60, Duration::from_secs(60))?;
     let desc = r.description.trim();
     if desc.is_empty() || desc.chars().count() > 2000 {
         return Err(bad("作りたいアプリの説明を1〜2000文字で入力してください"));
@@ -232,7 +251,7 @@ pub async fn generate_app(axum::extract::State(st): axum::extract::State<AppStat
          出力形式: {{\"name\": アプリ名, \"icon\": 絵文字1つ, \"description\": 1文の説明, \"fields\": [フィールド...]}}\n\
          フィールド: {{\"code\": 半角英小文字とアンダースコア, \"label\": 日本語の項目名, \"type\": 種類, \"required\": 真偽, \"options\": [選択肢] (radio/dropdown/checkbox のみ), \"width\": \"full\"|\"half\", \"unit\": 単位(任意), \"expression\": 計算式(calc のみ。上にある number/calc のコードを + - * / と SUM/ROUND で参照)}}\n\
          種類は次から選ぶ: {}。table は使わない。8〜15項目程度。最初の項目はレコードのタイトルになる text にする。JSON 以外は出力しない。",
-        FIELD_TYPES.iter().filter(|t| !matches!(**t, "table" | "lookup" | "section")).cloned().collect::<Vec<_>>().join(", ")
+        FIELD_TYPES.iter().filter(|t| !matches!(**t, "table" | "lookup" | "section" | "related")).cloned().collect::<Vec<_>>().join(", ")
     );
     let text = complete_logged(&st, &ctx.db, &ctx.tid, &s, "generate_app", &system, desc, 4000).await.map_err(bad)?;
     let mut v = extract_json(&text).ok_or_else(|| bad("AI の出力から JSON を読み取れませんでした。もう一度お試しください"))?;
@@ -254,6 +273,7 @@ pub async fn nl_query(
     Path((_, aid)): Path<(String, i64)>,
     Json(r): Json<QueryReq>,
 ) -> AppResult<Json<Value>> {
+    st.rate.check(&format!("ai:{}", ctx.tid), 60, Duration::from_secs(60))?;
     let (tid, actor) = (ctx.tid.clone(), ctx.actor());
     let app = ctx
         .db
@@ -324,6 +344,7 @@ fn tool_defs(anthropic: bool) -> Vec<Value> {
 
 /// 会話しながらアプリのデータを調べ・登録・更新するアシスタント（Paca のプロジェクト AI チャット / Dify のエージェントに相当）
 pub async fn chat(axum::extract::State(st): axum::extract::State<AppState>, ctx: TenantCtx, Json(r): Json<ChatReq>) -> AppResult<Json<Value>> {
+    st.rate.check(&format!("ai:{}", ctx.tid), 60, Duration::from_secs(60))?;
     let s = load_settings(&ctx.db, &ctx.tid).await?;
     if r.messages.is_empty() || r.messages.len() > 40 {
         return Err(bad("メッセージが不正です"));
@@ -359,7 +380,7 @@ pub async fn chat(axum::extract::State(st): axum::extract::State<AppState>, ctx:
         } else {
             json!({"model": s.model, "max_tokens": 2000, "temperature": 0.2, "messages": msgs, "tools": tools})
         };
-        let v = match post_llm(&s, &body).await {
+        let v = match post_llm(&st, &s, &body).await {
             Ok(v) => v,
             Err(e) => {
                 log_call(&ctx.db, &ctx.tid, &s, "assistant", started.elapsed().as_millis(), system.len(), &Err(e.clone())).await;

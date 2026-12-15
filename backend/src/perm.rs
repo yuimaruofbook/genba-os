@@ -1,7 +1,10 @@
 //! 認可（RBAC）: テナントロール × アプリ権限 × レコード閲覧範囲
 
+use std::collections::HashSet;
+
 use rusqlite::Connection;
 use serde::Serialize;
+use serde_json::{Map, Value};
 
 use crate::{error::AppResult, model::AppRow};
 
@@ -42,13 +45,7 @@ pub fn compute(actor: &Actor, app: &AppRow) -> AppPerms {
     }
     let mut p = AppPerms::default();
     for e in &app.settings.permissions {
-        let hit = match e.subject_type.as_str() {
-            "everyone" => true,
-            "user" => e.id.as_deref() == Some(actor.uid.as_str()),
-            "group" => e.id.as_ref().map(|g| actor.groups.contains(g)).unwrap_or(false),
-            _ => false,
-        };
-        if hit {
+        if subject_hits(actor, &e.subject_type, e.id.as_deref()) {
             p.view |= e.view || e.add || e.edit || e.delete || e.manage;
             p.add |= e.add;
             p.edit |= e.edit;
@@ -63,6 +60,92 @@ pub fn compute(actor: &Actor, app: &AppRow) -> AppPerms {
         return AppPerms::default();
     }
     p
+}
+
+fn subject_hits(actor: &Actor, subject_type: &str, id: Option<&str>) -> bool {
+    match subject_type {
+        "everyone" => true,
+        "user" => id == Some(actor.uid.as_str()),
+        "group" => id.map(|g| actor.groups.iter().any(|x| x == g)).unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// 項目単位の権限: 見せない項目と、見えるが編集できない項目
+#[derive(Clone, Debug, Default)]
+pub struct FieldPerms {
+    pub hidden: HashSet<String>,
+    pub readonly: HashSet<String>,
+}
+
+impl FieldPerms {
+    /// アプリの管理権限を持つ人は全項目を編集できる。それ以外は項目ごとの権限の最初に当てはまった行を使い、
+    /// どれにも当てはまらなければ見せない。
+    pub fn compute(actor: &Actor, app: &AppRow, perms: &AppPerms) -> Self {
+        let mut fp = FieldPerms::default();
+        if perms.manage {
+            return fp;
+        }
+        for f in app.fields.iter().filter(|f| !f.access.is_empty()) {
+            let level = f
+                .access
+                .iter()
+                .find(|a| subject_hits(actor, &a.subject_type, a.id.as_deref()))
+                .map(|a| a.level.as_str())
+                .unwrap_or("none");
+            match level {
+                "edit" => {}
+                "view" => {
+                    fp.readonly.insert(f.code.clone());
+                }
+                _ => {
+                    fp.hidden.insert(f.code.clone());
+                }
+            }
+        }
+        fp
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hidden.is_empty() && self.readonly.is_empty()
+    }
+
+    /// 利用者に見せるアプリ定義（見せない項目を除く）。絞り込み・並び替え・集計・CSV の対象もこれで決まる
+    pub fn visible_app(&self, app: &AppRow) -> AppRow {
+        if self.hidden.is_empty() {
+            return app.clone();
+        }
+        let mut a = app.clone();
+        a.fields.retain(|f| !self.hidden.contains(&f.code));
+        if a.settings.title_field.as_ref().map(|t| self.hidden.contains(t)).unwrap_or(false) {
+            a.settings.title_field = None;
+        }
+        a
+    }
+
+    /// レコードの値から見せない項目を取り除く
+    pub fn redact(&self, data: &mut Map<String, Value>) {
+        for code in &self.hidden {
+            data.remove(code);
+        }
+    }
+
+    /// 変更履歴の詳細（{"changes": {code: {from, to}}}）から見せない項目を取り除く
+    pub fn redact_history(&self, detail: &mut Value) {
+        if let Some(ch) = detail.get_mut("changes").and_then(Value::as_object_mut) {
+            for code in &self.hidden {
+                ch.remove(code);
+            }
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut h: Vec<&String> = self.hidden.iter().collect();
+        let mut r: Vec<&String> = self.readonly.iter().collect();
+        h.sort();
+        r.sort();
+        serde_json::json!({"hidden": h, "readonly": r})
+    }
 }
 
 /// レコード単位の閲覧範囲

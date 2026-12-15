@@ -11,10 +11,12 @@ export function setUnauthorizedHandler(fn: () => void) {
 
 export class ApiError extends Error {
   status: number
+  code: string
   fields: { field: string; message: string }[]
-  constructor(status: number, message: string, fields?: { field: string; message: string }[]) {
+  constructor(status: number, message: string, fields?: { field: string; message: string }[], code?: string) {
     super(message)
     this.status = status
+    this.code = code ?? ''
     this.fields = fields ?? []
   }
 }
@@ -46,7 +48,7 @@ export async function api<T = any>(method: string, path: string, body?: unknown,
       /* ignore */
     }
     if (res.status === 401 && onUnauthorized && !path.startsWith('/auth/')) onUnauthorized()
-    throw new ApiError(res.status, data.message ?? `エラーが発生しました (${res.status})`, data.fields)
+    throw new ApiError(res.status, data.message ?? `エラーが発生しました (${res.status})`, data.fields, data.error)
   }
   return res.json()
 }
@@ -55,7 +57,7 @@ export const get = <T = any>(p: string) => api<T>('GET', p)
 export const post = <T = any>(p: string, b?: unknown) => api<T>('POST', p, b ?? {})
 export const put = <T = any>(p: string, b?: unknown) => api<T>('PUT', p, b ?? {})
 export const patch = <T = any>(p: string, b?: unknown) => api<T>('PATCH', p, b ?? {})
-export const del = <T = any>(p: string) => api<T>('DELETE', p)
+export const del = <T = any>(p: string, b?: unknown) => api<T>('DELETE', p, b)
 
 export function qs(params: Record<string, unknown>): string {
   const u = new URLSearchParams()

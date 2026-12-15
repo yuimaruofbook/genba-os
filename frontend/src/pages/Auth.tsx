@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { errorMessage, get, post } from '../api'
+import { useEffect, useRef, useState } from 'react'
+import { ApiError, errorMessage, get, post } from '../api'
 import { Icon } from '../components/icons'
 import { ErrorBox } from '../components/ui'
 import { navigate } from '../router'
@@ -44,18 +44,51 @@ function AuthShell({ children, title }: { children: React.ReactNode; title: stri
   )
 }
 
+const SSO_ERROR_MESSAGES: Record<string, string> = {
+  disabled: 'SSOログインは有効ではありません',
+  state: 'SSOログインのセッションが無効です。もう一度SSOでログインしてください',
+  invalid_request: 'SSOログインリクエストが不正です。もう一度お試しください',
+  discovery: 'SSOプロバイダーへの接続に失敗しました。しばらくしてからもう一度お試しください',
+  token: 'SSOプロバイダーとの認証に失敗しました。もう一度お試しください',
+  provider: 'SSOプロバイダー側でログインがキャンセルされました',
+  invalid_token: 'SSOの認証情報の検証に失敗しました。もう一度お試しください',
+  no_email: 'SSOプロバイダーからメールアドレスを取得できませんでした',
+  unverified: 'SSOプロバイダーでメールアドレスの確認ができていません',
+  domain: 'このメールアドレスのドメインではSSOログインできません',
+  not_found: 'このSSOアカウントに対応するユーザーが見つかりません。先に新規登録するか、管理者に連絡してください',
+  internal: 'SSOログインに失敗しました。しばらくしてからもう一度お試しください',
+}
+
+function hashQuery(): URLSearchParams {
+  return new URLSearchParams(window.location.hash.split('?')[1] ?? '')
+}
+
 export function Login() {
   const { setMe } = useSession()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [error, setError] = useState<string | null>(null)
+  const [totpNeeded, setTotpNeeded] = useState(false)
+  const [totp, setTotp] = useState('')
+  const [error, setError] = useState<string | null>(() => {
+    const code = hashQuery().get('sso_error')
+    return code ? (SSO_ERROR_MESSAGES[code] ?? 'SSOログインに失敗しました。もう一度お試しください') : null
+  })
   const [busy, setBusy] = useState(false)
-  const submit = async (e: React.FormEvent) => {
+  const [ssoPending] = useState(() => hashQuery().get('sso_pending') ?? '')
+  const [oidc, setOidc] = useState<{ enabled: boolean; name: string } | null>(null)
+  useEffect(() => {
+    get('/config')
+      .then((c) => {
+        if (c?.oidc) setOidc(c.oidc)
+      })
+      .catch(() => {})
+  }, [])
+  const submitSsoTotp = async (e: React.FormEvent) => {
     e.preventDefault()
     setBusy(true)
     setError(null)
     try {
-      const me = await post<Me>('/auth/login', { email, password })
+      const me = await post<Me>('/auth/oidc/totp', { pending: ssoPending, totp })
       setMe(me)
       navigate(me.tenants[0] ? `/t/${me.tenants[0].id}` : '/')
     } catch (err) {
@@ -64,26 +97,70 @@ export function Login() {
       setBusy(false)
     }
   }
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    setError(null)
+    try {
+      const me = await post<Me>('/auth/login', { email, password, ...(totpNeeded ? { totp } : {}) })
+      setMe(me)
+      navigate(me.tenants[0] ? `/t/${me.tenants[0].id}` : '/')
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'totp_required') {
+        setTotpNeeded(true)
+        setError('2段階認証コードを入力してください')
+      } else if (err instanceof ApiError && err.code === 'email_unverified') {
+        setError('メールアドレスの確認がまだ完了していません。確認メール内のリンクを開いて登録を完了してください。（確認メールは10分に1回まで再送されます）')
+      } else {
+        setError(errorMessage(err))
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
   return (
     <AuthShell title="ログイン">
-      <form onSubmit={submit} className="stack">
-        <ErrorBox error={error} />
-        <label>
-          メールアドレス
-          <input type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
-        </label>
-        <label>
-          パスワード
-          <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
-        </label>
-        <button className="btn primary block" disabled={busy}>{busy ? 'ログイン中…' : 'ログイン'}</button>
-      </form>
-      <p className="center small">
-        <a href="#/forgot">パスワードをお忘れの方</a>
-      </p>
-      <p className="center small">
-        アカウントをお持ちでない方は <a href="#/signup">新規登録（無料）</a>
-      </p>
+      {ssoPending ? (
+        <form onSubmit={submitSsoTotp} className="stack">
+          <ErrorBox error={error} />
+          <p className="muted small">SSOでログインしました。2段階認証コードを入力してください（5分以内）。</p>
+          <label>
+            認証コード（6桁コード、またはリカバリコード）
+            <input inputMode="text" autoComplete="one-time-code" value={totp} onChange={(e) => setTotp(e.target.value)} required placeholder="123456" />
+          </label>
+          <button className="btn primary block" disabled={busy || !totp}>{busy ? '確認中…' : 'ログイン'}</button>
+        </form>
+      ) : (
+        <>
+          <form onSubmit={submit} className="stack">
+            <ErrorBox error={error} />
+            <label>
+              メールアドレス
+              <input type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+            </label>
+            <label>
+              パスワード
+              <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+            </label>
+            {totpNeeded && (
+              <label>
+                認証コード（6桁コード、またはリカバリコード）
+                <input inputMode="text" autoComplete="one-time-code" value={totp} onChange={(e) => setTotp(e.target.value)} required placeholder="123456" />
+              </label>
+            )}
+            <button className="btn primary block" disabled={busy || (totpNeeded && !totp)}>{busy ? 'ログイン中…' : 'ログイン'}</button>
+          </form>
+          {oidc?.enabled && (
+            <a className="btn block" href="/api/auth/oidc/start" style={{ marginTop: 14, display: 'flex', boxSizing: 'border-box' }}>{oidc.name || 'SSO'} でログイン</a>
+          )}
+          <p className="center small">
+            <a href="#/forgot">パスワードをお忘れの方</a>
+          </p>
+          <p className="center small">
+            アカウントをお持ちでない方は <a href="#/signup">新規登録（無料）</a>
+          </p>
+        </>
+      )}
     </AuthShell>
   )
 }
@@ -93,6 +170,7 @@ export function Signup({ invite }: { invite?: string }) {
   const [form, setForm] = useState({ name: '', email: '', password: '', tenant_name: '' })
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [verifySent, setVerifySent] = useState(false)
   const [inviteInfo, setInviteInfo] = useState<{ tenant_name: string } | null>(null)
 
   useEffect(() => {
@@ -121,7 +199,11 @@ export function Signup({ invite }: { invite?: string }) {
     setBusy(true)
     setError(null)
     try {
-      const m = await post<Me>('/auth/signup', { ...form, invite })
+      const m = await post<Me & { verify_required?: boolean }>('/auth/signup', { ...form, invite })
+      if (m.verify_required) {
+        setVerifySent(true)
+        return
+      }
       setMe(m)
       navigate(`/t/${m.tenants[m.tenants.length - 1].id}`)
     } catch (err) {
@@ -145,6 +227,15 @@ export function Signup({ invite }: { invite?: string }) {
           </>
         )}
         <p className="center small"><a href="#/">戻る</a></p>
+      </AuthShell>
+    )
+  }
+
+  if (verifySent) {
+    return (
+      <AuthShell title="確認メールを送信しました">
+        <p className="ok-box">確認メールを送信しました。メール内のリンクを開いて登録を完了してください</p>
+        <p className="center small"><a href="#/login">ログインへ</a></p>
       </AuthShell>
     )
   }
@@ -247,6 +338,29 @@ export function ResetPassword({ token }: { token: string }) {
           <button className="btn primary block">変更する</button>
         </form>
       )}
+      <p className="center small"><a href="#/login">ログインへ</a></p>
+    </AuthShell>
+  )
+}
+
+export function VerifyEmail({ token }: { token: string }) {
+  const { setMe, refresh } = useSession()
+  const [error, setError] = useState<string | null>(null)
+  const started = useRef(false)
+  useEffect(() => {
+    if (started.current) return
+    started.current = true
+    post<Me>(`/auth/verify?token=${encodeURIComponent(token)}`)
+      .then((m) => {
+        setMe(m)
+        navigate(m.tenants[0] ? `/t/${m.tenants[0].id}` : '/')
+        void refresh()
+      })
+      .catch((e) => setError(errorMessage(e)))
+  }, [token, setMe, refresh])
+  return (
+    <AuthShell title="メールアドレスの確認">
+      {error ? <ErrorBox error={error} /> : <p className="muted">メールアドレスを確認しています…</p>}
       <p className="center small"><a href="#/login">ログインへ</a></p>
     </AuthShell>
   )

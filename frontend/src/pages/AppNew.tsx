@@ -182,7 +182,7 @@ export function AppNew() {
               <div className="app-desc">{t.description}</div>
               {t.fields.length > 0 && (
                 <div className="tpl-meta">
-                  <span>{t.fields.filter((f) => f.type !== 'section').length}項目</span>
+                  <span>{t.fields.filter((f) => f.type !== 'section' && f.type !== 'related').length}項目</span>
                   {t.settings?.workflow?.enabled && <span>承認フロー</span>}
                   {!!t.views?.length && <span>ビュー{t.views.length}</span>}
                   {!!t.automations?.length && <span>自動化{t.automations.length}</span>}

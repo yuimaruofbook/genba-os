@@ -374,7 +374,7 @@ const BASE_BLUEPRINTS: Blueprint[] = [
         {
           type: 'create_record',
           name: 'レコードを登録',
-          config: { values: Object.fromEntries(app.fields.filter((f) => f.type !== 'section' && f.type !== 'calc').slice(0, 4).map((f) => [f.code, `{{trigger.body.${f.code}}}`])) },
+          config: { values: Object.fromEntries(app.fields.filter((f) => f.type !== 'section' && f.type !== 'related' && f.type !== 'calc').slice(0, 4).map((f) => [f.code, `{{trigger.body.${f.code}}}`])) },
         },
       ],
     }),
@@ -554,7 +554,7 @@ const BASE_BLUEPRINTS: Blueprint[] = [
         {
           type: 'create_record',
           name: '転記先に登録',
-          config: { app_id: app.id, values: Object.fromEntries(app.fields.filter((f) => !['section', 'calc', 'file', 'table'].includes(f.type)).slice(0, 4).map((f) => [f.code, `{{record.${f.code}}}`])) },
+          config: { app_id: app.id, values: Object.fromEntries(app.fields.filter((f) => !['section', 'related', 'calc', 'file', 'table'].includes(f.type)).slice(0, 4).map((f) => [f.code, `{{record.${f.code}}}`])) },
         },
         { type: 'add_comment', name: '転記したことを残す', config: { body: '📄 {{today}} に転記しました（レコード {{steps.1.record_id}}）' } },
       ],
@@ -1230,7 +1230,7 @@ export function AutomationEditor({ id, query }: { id: number | null; query: URLS
   const vars: { label: string; value: string }[] = [
     ...(recordBased || draft.trigger.type === 'record.deleted'
       ? [
-          ...app.fields.filter((f) => f.type !== 'section').map((f) => ({ label: f.label, value: `{{record.${f.code}}}` })),
+          ...app.fields.filter((f) => f.type !== 'section' && f.type !== 'related').map((f) => ({ label: f.label, value: `{{record.${f.code}}}` })),
           { label: 'レコード番号', value: '{{record.$id}}' },
           ...(app.settings.workflow.enabled ? [{ label: 'ステータス', value: '{{record.$status}}' }] : []),
         ]
@@ -1540,7 +1540,7 @@ function defaultConfig(type: string): any {
 }
 
 function TriggerOptions({ app, trigger, onChange, hookUrl }: { app: AppDef; trigger: Trigger; onChange: (t: Trigger) => void; hookUrl: string | null }) {
-  const fields = app.fields.filter((f) => f.type !== 'section')
+  const fields = app.fields.filter((f) => f.type !== 'section' && f.type !== 'related')
   if (trigger.type === 'record.updated')
     return (
       <div className="sub-panel stack">
@@ -1642,7 +1642,7 @@ export function CopyField({ value }: { value: string }) {
 }
 
 function ValueRows({ fields, values, onChange }: { fields: Field[]; values: Record<string, any>; onChange: (v: Record<string, any>) => void }) {
-  const editable = fields.filter((f) => !['section', 'calc', 'file'].includes(f.type))
+  const editable = fields.filter((f) => !['section', 'related', 'calc', 'file'].includes(f.type))
   const entries = Object.entries(values ?? {})
   const unused = editable.filter((f) => !(f.code in (values ?? {})))
   return (
@@ -1986,11 +1986,13 @@ function TestPanel({ auto, dirty, onRun }: { auto: Automation; dirty: boolean; o
 function RecentRuns({ automationId }: { automationId: number }) {
   const { tid } = useTenant()
   const [runs, setRuns] = useState<RunLog[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const [open, setOpen] = useState<number | null>(null)
   const load = useCallback(() => {
+    setError(null)
     get(`/t/${tid}/automation-runs?automation_id=${automationId}`)
       .then((r) => setRuns(r.runs))
-      .catch(() => setRuns([]))
+      .catch((e) => setError(errorMessage(e)))
   }, [tid, automationId])
   useEffect(() => {
     load()
@@ -2005,8 +2007,9 @@ function RecentRuns({ automationId }: { automationId: number }) {
           <Icon name="history" size={15} />
         </button>
       </div>
+      <ErrorBox error={error} onRetry={load} />
       {runs === null ? (
-        <Loading />
+        !error && <Loading />
       ) : runs.length === 0 ? (
         <p className="muted small">まだ実行されていません</p>
       ) : (
@@ -2033,12 +2036,17 @@ function RecentRuns({ automationId }: { automationId: number }) {
 export function RunModal({ runId, onClose }: { runId: number; onClose: () => void }) {
   const { tid } = useTenant()
   const [run, setRun] = useState<RunLog | null>(null)
-  useEffect(() => {
-    get(`/t/${tid}/automation-runs/${runId}`).then(setRun).catch(() => {})
+  const [error, setError] = useState<string | null>(null)
+  const load = useCallback(() => {
+    setError(null)
+    get(`/t/${tid}/automation-runs/${runId}`)
+      .then(setRun)
+      .catch((e) => setError(errorMessage(e)))
   }, [tid, runId])
+  useEffect(load, [load])
   return (
     <Modal title={`実行 #${run?.id ?? runId}`} onClose={onClose} wide>
-      {run ? <RunView run={run} onReplace={setRun} /> : <Loading />}
+      {error ? <ErrorBox error={error} onRetry={load} /> : run ? <RunView run={run} onReplace={setRun} /> : <Loading />}
     </Modal>
   )
 }

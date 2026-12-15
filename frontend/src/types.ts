@@ -1,12 +1,46 @@
 export type FieldType =
   | 'text' | 'textarea' | 'number' | 'date' | 'datetime'
   | 'radio' | 'checkbox' | 'dropdown' | 'user' | 'file'
-  | 'lookup' | 'calc' | 'section' | 'table'
+  | 'lookup' | 'calc' | 'section' | 'table' | 'related'
+  | 'link' | 'email' | 'phone' | 'autonumber'
+
+/** 項目単位の権限（上から順に最初に当てはまった行を使う） */
+export interface FieldAccess {
+  type: 'everyone' | 'group' | 'user'
+  id?: string | null
+  level: 'edit' | 'view' | 'none'
+}
+
+/** 表示条件 */
+export interface ShowIf {
+  field: string
+  op: string
+  value?: unknown
+}
+
+export interface FieldPerms {
+  hidden: string[]
+  readonly: string[]
+}
 
 export interface LookupCfg {
   app_id: number
   key_field: string
   copies: { from: string; to: string }[]
+}
+
+export interface RelatedCfg {
+  /** 参照先のアプリID */
+  app_id: number
+  /** このアプリ側のフィールドコード */
+  this_field: string
+  /** 参照先アプリ側のフィールドコード */
+  match_field: string
+  /** 一覧に表示するフィールドコード */
+  show_fields: string[]
+  sort?: string
+  order?: string
+  limit?: number
 }
 
 export interface Field {
@@ -19,10 +53,15 @@ export interface Field {
   default?: unknown
   expression?: string
   lookup?: LookupCfg
+  related?: RelatedCfg
   width?: 'full' | 'half'
   help?: string
   decimals?: number
   unit?: string
+  access?: FieldAccess[]
+  show_if?: ShowIf
+  prefix?: string
+  digits?: number
   /** テーブル（明細）の列 */
   fields?: Field[]
 }
@@ -102,6 +141,7 @@ export interface AppDef {
   updated_at: string
   revision: number
   perms: Perms
+  field_perms?: FieldPerms
 }
 
 export interface AppSummary {
@@ -134,6 +174,7 @@ export interface RecordDetail {
   record: RecordData
   actions: { id: string; name: string; to: string; comment?: 'required' | 'optional' | null }[]
   perms: Perms
+  field_perms?: FieldPerms
 }
 
 export interface Member {
@@ -174,7 +215,7 @@ export interface TenantRef {
 }
 
 export interface Me {
-  user: { id: string; email: string; name: string; created_at: string }
+  user: { id: string; email: string; name: string; created_at: string; totp_enabled?: boolean; has_password?: boolean }
   tenants: TenantRef[]
   csrf?: string
   /** none: ログインなし（ローカル利用） / password: メール＋パスワード */

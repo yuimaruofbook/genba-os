@@ -51,6 +51,7 @@ function useOverview() {
   const [v, setV] = useState<any>(null)
   const [error, setError] = useState<string | null>(null)
   const load = useCallback(() => {
+    setError(null)
     get(`/t/${tid}/admin/overview`).then(setV).catch((e) => setError(errorMessage(e)))
   }, [tid])
   useEffect(load, [load])
@@ -59,9 +60,9 @@ function useOverview() {
 
 function Overview() {
   const { tid } = useTenant()
-  const { v, error } = useOverview()
+  const { v, error, load } = useOverview()
   const [run, setRun] = useState<number | null>(null)
-  if (error) return <ErrorBox error={error} />
+  if (error) return <ErrorBox error={error} onRetry={load} />
   if (!v) return <Loading />
   const runs = v.runs_24h ?? {}
   const maxAct = Math.max(1, ...v.activity.map((a: any) => a.created))
@@ -191,18 +192,24 @@ function Runs() {
   const { tid } = useTenant()
   const [status, setStatus] = useState('')
   const [runs, setRuns] = useState<RunLog[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const [open, setOpen] = useState<number | null>(null)
   const [more, setMore] = useState(false)
   const load = useCallback(
-    (before?: number) =>
-      get(`/t/${tid}/automation-runs?${status ? `status=${status}&` : ''}${before ? `before=${before}` : ''}`).then((r) => {
+    async (before?: number) => {
+      if (!before) setError(null)
+      try {
+        const r = await get(`/t/${tid}/automation-runs?${status ? `status=${status}&` : ''}${before ? `before=${before}` : ''}`)
         setRuns((old) => (before ? [...(old ?? []), ...r.runs] : r.runs))
         setMore(r.runs.length === 100)
-      }),
+      } catch (e) {
+        setError(errorMessage(e))
+      }
+    },
     [tid, status],
   )
   useEffect(() => {
-    load().catch(() => setRuns([]))
+    load()
   }, [load])
   return (
     <div className="stack">
@@ -218,8 +225,9 @@ function Runs() {
           <Icon name="history" size={15} /> 更新
         </button>
       </div>
+      <ErrorBox error={error} onRetry={() => load()} />
       {runs === null ? (
-        <Loading />
+        !error && <Loading />
       ) : runs.length === 0 ? (
         <p className="muted">実行履歴はありません</p>
       ) : (
@@ -278,17 +286,23 @@ const PRESETS = [
 function AiSettings() {
   const { tid, reloadTenant } = useTenant()
   const [s, setS] = useState<any>(null)
+  const [error, setError] = useState<string | null>(null)
   const [key, setKey] = useState('')
   const [test, setTest] = useState<any>(null)
   const [busy, setBusy] = useState(false)
   const [models, setModels] = useState<string[]>([])
-  useEffect(() => {
-    get(`/t/${tid}/ai/settings`).then(setS).catch(() => {})
+  const load = useCallback(() => {
+    setError(null)
+    get(`/t/${tid}/ai/settings`)
+      .then(setS)
+      .catch((e) => setError(errorMessage(e)))
   }, [tid])
+  useEffect(load, [load])
   // Ollama ならインストール済みのモデルを候補に出す（ブラウザから直接 127.0.0.1 に問い合わせ。CSP で拒否される場合は手入力）
   useEffect(() => {
     setModels([])
   }, [s?.base_url])
+  if (error && !s) return <ErrorBox error={error} onRetry={load} />
   if (!s) return <Loading />
   const save = async () => {
     setBusy(true)
@@ -310,6 +324,7 @@ function AiSettings() {
   }
   return (
     <div className="settings-body stack">
+      <ErrorBox error={error} onRetry={load} />
       <p className="muted">
         自動化の「AI に依頼」ステップ、説明文からのアプリ作成、自然文でのレコード検索に使う AI を設定します。OpenAI 互換 API（OpenAI・Azure・Ollama・LM Studio・vLLM など）と Anthropic（Claude）に対応しています。
         ローカルの Ollama を使えば、データは外部に送られません。
@@ -369,8 +384,8 @@ function AiSettings() {
 }
 
 function System() {
-  const { v, error } = useOverview()
-  if (error) return <ErrorBox error={error} />
+  const { v, error, load } = useOverview()
+  if (error) return <ErrorBox error={error} onRetry={load} />
   if (!v) return <Loading />
   const s = v.system
   return (
@@ -399,8 +414,83 @@ function System() {
           {fmtSize(v.storage.files_dir_bytes)}（{v.counts.files}件）
         </dd>
       </dl>
-      <p className="help">バックアップは「データの保存先」フォルダをそのままコピーしてください。</p>
+      <Backups />
     </div>
+  )
+}
+
+// ---------- バックアップ（テナントDBのスナップショット。添付ファイルは含まれません） ----------
+function Backups() {
+  const { tid } = useTenant()
+  const [list, setList] = useState<any[] | null>(null)
+  const [lastSuccess, setLastSuccess] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const load = useCallback(() => {
+    get(`/t/${tid}/admin/backups`)
+      .then((r) => {
+        setList(r.backups ?? [])
+        setLastSuccess(r.last_success_at ?? r.backups?.[0]?.created_at ?? null)
+      })
+      .catch((e) => setError(errorMessage(e)))
+  }, [tid])
+  useEffect(load, [load])
+  const create = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      await post(`/t/${tid}/admin/backup`)
+      toast.success('バックアップを作成しました')
+      load()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <section className="panel stack">
+      <h3>バックアップ</h3>
+      <ErrorBox error={error} />
+      <p className="muted small">
+        テナントのデータベースのスナップショットです（添付ファイルは含まれません）。新しい順に最新14件を保持します。最終成功: {lastSuccess ? fmtDateTime(lastSuccess) : 'まだありません'}
+      </p>
+      <div className="row">
+        <button className="btn primary" onClick={create} disabled={busy}>
+          <Icon name="download" size={15} /> 今すぐバックアップ
+        </button>
+      </div>
+      {list === null ? (
+        <Loading />
+      ) : list.length === 0 ? (
+        <p className="muted small">バックアップはまだありません</p>
+      ) : (
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>日時</th>
+                <th>サイズ</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {list.map((b) => (
+                <tr key={b.name}>
+                  <td className="nowrap">{fmtDateTime(b.created_at)}</td>
+                  <td className="num">{fmtSize(b.size)}</td>
+                  <td>
+                    <a className="btn small ghost" href={`/api/t/${tid}/admin/backups/${b.name}`}>
+                      <Icon name="download" size={15} /> ダウンロード
+                    </a>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
   )
 }
 
@@ -503,11 +593,14 @@ function AiLogs() {
   const { tid } = useTenant()
   const [data, setData] = useState<any>(null)
   const [error, setError] = useState<string | null>(null)
-  const load = useCallback(() => get(`/t/${tid}/ai/logs`).then(setData).catch((e) => setError(errorMessage(e))), [tid])
+  const load = useCallback(() => {
+    setError(null)
+    return get(`/t/${tid}/ai/logs`).then(setData).catch((e) => setError(errorMessage(e)))
+  }, [tid])
   useEffect(() => {
     load()
   }, [load])
-  if (error) return <ErrorBox error={error} />
+  if (error) return <ErrorBox error={error} onRetry={load} />
   if (!data) return <Loading />
   const w = data.week
   return (

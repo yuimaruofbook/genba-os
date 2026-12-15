@@ -1,6 +1,7 @@
 // トースト通知と確認ダイアログ（window.alert / confirm を使わない）
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { Icon } from './components/icons'
+import { useDialogFocus } from './components/ui'
 
 type ToastKind = 'success' | 'error' | 'info'
 interface Toast {
@@ -80,6 +81,9 @@ export function confirmDialog(o: ConfirmOpts): Promise<boolean> {
 
 export function ConfirmHost() {
   const [, set] = useState(0)
+  const titleId = useId()
+  const dialogRef = useRef<HTMLDivElement>(null)
+  const cancelBtn = useRef<HTMLButtonElement>(null)
   const btn = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     const l = () => set((n) => n + 1)
@@ -88,32 +92,32 @@ export function ConfirmHost() {
       cListeners.delete(l)
     }
   }, [])
-  useEffect(() => {
-    if (pending) btn.current?.focus()
-  })
-  if (!pending) return null
-  const p = pending
   const close = (ok: boolean) => {
+    const p = pending
     pending = null
-    p.resolve(ok)
+    p?.resolve(ok)
     set((n) => n + 1)
   }
+  // 破壊的操作ではキャンセル側へ初期フォーカスを置く（Enter の誤爆防止）
+  useDialogFocus(dialogRef, () => close(false), () => (pending?.danger ? cancelBtn.current : btn.current), pending !== null)
+  if (!pending) return null
+  const p = pending
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && close(false)} onKeyDown={(e) => e.key === 'Escape' && close(false)}>
-      <div className="modal confirm" role="alertdialog" aria-modal="true" aria-label={p.title}>
+    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && close(false)}>
+      <div ref={dialogRef} tabIndex={-1} className="modal confirm" role="dialog" aria-modal="true" aria-labelledby={titleId}>
         <div className="modal-body">
           <div className="confirm-head">
             <span className={'confirm-icon' + (p.danger ? ' danger' : '')}>
               <Icon name={p.danger ? 'trash' : 'bell'} size={20} />
             </span>
             <div>
-              <h3>{p.title}</h3>
+              <h3 id={titleId}>{p.title}</h3>
               {p.message && <div className="muted">{p.message}</div>}
             </div>
           </div>
         </div>
         <div className="modal-foot">
-          <button className="btn ghost" onClick={() => close(false)}>キャンセル</button>
+          <button ref={cancelBtn} className="btn ghost" onClick={() => close(false)}>キャンセル</button>
           <button ref={btn} className={'btn ' + (p.danger ? 'danger solid' : 'primary')} onClick={() => close(true)}>
             {p.confirmLabel ?? 'OK'}
           </button>

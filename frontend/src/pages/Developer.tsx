@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { del, errorMessage, get, post } from '../api'
 import { Icon } from '../components/icons'
-import { Loading, Tabs } from '../components/ui'
+import { ErrorBox, Loading, Tabs } from '../components/ui'
 import { toast } from '../feedback'
 import { fmtDateTime, fmtRelative } from '../format'
 import { useSession, useTenant } from '../session'
@@ -17,27 +17,39 @@ export function Developer() {
   const mcpUrl = `${origin}/api/mcp`
   const [client, setClient] = useState<Client>('claude-code')
   const [tokens, setTokens] = useState<any[] | null>(null)
+  const [tokenExpiry, setTokenExpiry] = useState('90')
+  const [tokenScope, setTokenScope] = useState('write')
   const [newToken, setNewToken] = useState<string | null>(null)
   const [tools, setTools] = useState<any[] | null>(null)
+  const [tokensError, setTokensError] = useState<string | null>(null)
+  const [toolsError, setToolsError] = useState<string | null>(null)
   const local = me?.auth_mode === 'none'
 
   const loadTokens = useCallback(() => {
-    get(`/t/${tid}/tokens`).then((r) => setTokens(r.tokens)).catch(() => setTokens([]))
+    setTokensError(null)
+    get(`/t/${tid}/tokens`)
+      .then((r) => setTokens(r.tokens))
+      .catch((e) => setTokensError(errorMessage(e)))
   }, [tid])
   useEffect(loadTokens, [loadTokens])
-  useEffect(() => {
+  const loadTools = useCallback(() => {
+    setToolsError(null)
     // ツール一覧は MCP サーバー自身に問い合わせる（ローカルモードならトークン不要）
     const headers: Record<string, string> = { 'content-type': 'application/json' }
     if (newToken) headers.authorization = `Bearer ${newToken}`
     fetch('/api/mcp', { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) })
       .then((r) => r.json())
-      .then((r) => setTools(r.result?.tools ?? []))
-      .catch(() => setTools([]))
+      .then((r) => {
+        if (r.error) throw new Error(r.error.message ?? 'ツール一覧を取得できませんでした')
+        setTools(r.result?.tools ?? [])
+      })
+      .catch((e) => setToolsError(errorMessage(e)))
   }, [newToken])
+  useEffect(loadTools, [loadTools])
 
   const createToken = async () => {
     try {
-      const r = await post(`/t/${tid}/tokens`, { name: `AI エージェント ${new Date().toLocaleDateString('ja-JP')}` })
+      const r = await post(`/t/${tid}/tokens`, { name: `AI エージェント ${new Date().toLocaleDateString('ja-JP')}`, expires_in_days: tokenExpiry === '' ? null : Number(tokenExpiry), scope: tokenScope })
       setNewToken(r.token)
       loadTokens()
       toast.success('API トークンを発行しました。この画面でだけ表示されます')
@@ -116,7 +128,9 @@ export function Developer() {
           <summary>
             使えるツール（{tools?.length ?? '…'}）
           </summary>
-          {tools === null ? (
+          {toolsError ? (
+            <ErrorBox error={toolsError} onRetry={loadTools} />
+          ) : tools === null ? (
             <Loading />
           ) : (
             <div className="table-wrap">
@@ -166,13 +180,30 @@ export function Developer() {
             <CopyField value={newToken} />
           </div>
         )}
-        <div>
+        <div className="row">
+          <label>
+            スコープ
+            <select value={tokenScope} onChange={(e) => setTokenScope(e.target.value)} aria-label="スコープ">
+              <option value="write">読み書き</option>
+              <option value="read">読み取り専用</option>
+            </select>
+          </label>
+          <label>
+            有効期限
+            <select value={tokenExpiry} onChange={(e) => setTokenExpiry(e.target.value)}>
+              <option value="30">30日</option>
+              <option value="90">90日</option>
+              <option value="365">365日</option>
+              <option value="">無期限</option>
+            </select>
+          </label>
           <button className="btn primary" onClick={createToken}>
             <Icon name="plus" size={16} /> トークンを発行
           </button>
         </div>
+        <ErrorBox error={tokensError} onRetry={loadTokens} />
         {tokens === null ? (
-          <Loading />
+          !tokensError && <Loading />
         ) : (
           tokens.length > 0 && (
             <div className="table-wrap">
@@ -180,8 +211,10 @@ export function Developer() {
                 <thead>
                   <tr>
                     <th>名前</th>
+                    <th>スコープ</th>
                     <th>作成</th>
                     <th>最終利用</th>
+                    <th>有効期限</th>
                     <th></th>
                   </tr>
                 </thead>
@@ -189,8 +222,10 @@ export function Developer() {
                   {tokens.map((t) => (
                     <tr key={t.id}>
                       <td>{t.name}</td>
+                      <td className="nowrap">{t.scope === 'read' ? '読み取り専用' : '読み書き'}</td>
                       <td className="nowrap">{fmtDateTime(t.created_at)}</td>
                       <td className="nowrap">{t.last_used_at ? fmtRelative(t.last_used_at) : '未使用'}</td>
+                      <td className="nowrap">{t.expires_at ? fmtDateTime(t.expires_at) : '無期限'}</td>
                       <td>
                         <button
                           className="btn small ghost danger"

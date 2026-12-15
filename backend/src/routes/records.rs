@@ -20,7 +20,7 @@ use crate::{
         eval_condition, is_empty_value, load_app, num_value, value_text, ActionDef, AppRow, AssigneeRule, Condition,
         Field,
     },
-    perm::{self, Access, Actor, AppPerms},
+    perm::{self, Access, Actor, AppPerms, FieldPerms},
     automation, outbox, search,
     util::{is_valid_code, like_pattern, now},
     AppState,
@@ -341,14 +341,25 @@ pub fn build_query(
     let mut wh = vec!["records.tenant_id = ?".to_string(), format!("records.app_id = {}", app.id)];
     let access = Access::build(c, tid, actor, app, perms)?;
     wh.push(access.sql(&mut params));
+    // 項目単位の権限: 利用者が指定する絞り込み・並び替え・検索は、見せてよい項目だけを対象にする
+    // （見えない項目で絞り込めると、値を推測できてしまうため）。共有ビューの条件は作成者が決めたものなので全項目で評価する
+    let fp = FieldPerms::compute(actor, app, perms);
+    let vapp = fp.visible_app(app);
 
     let mut conds: Vec<Condition> = Vec::new();
     let mut sort: Option<(String, String)> = None;
+    let mut sort_from_shared_view = false;
+    let mut view_conds: Vec<Condition> = Vec::new();
     if let Some(vid) = p.view {
         let v = load_view(c, tid, app.id, vid, &actor.uid)?;
-        conds.extend(v.config.filters);
+        let shared = v.shared;
+        view_conds = v.config.filters.clone();
+        for cnd in v.config.filters.iter().filter(|c| !c.field.is_empty()) {
+            wh.push(cond_sql(if shared { app } else { &vapp }, tid, cnd, &actor.uid, &mut params)?);
+        }
         if let Some(s) = v.config.sort.filter(|s| !s.field.is_empty()) {
             sort = Some((s.field, s.dir));
+            sort_from_shared_view = shared;
         }
     }
     if let Some(f) = p.filters.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -359,11 +370,25 @@ pub fn build_query(
         return Err(bad("条件が多すぎます"));
     }
     for cnd in conds.iter().filter(|c| !c.field.is_empty()) {
-        wh.push(cond_sql(app, tid, cnd, &actor.uid, &mut params)?);
+        wh.push(cond_sql(&vapp, tid, cnd, &actor.uid, &mut params)?);
     }
+    // 見えない項目があるときは、全文索引で候補を絞ったうえで、見える項目のどれかに語が含まれることを確かめる
+    let visible_text: Option<String> = (!fp.hidden.is_empty()).then(|| {
+        let cols: Vec<String> = vapp
+            .fields
+            .iter()
+            .filter(|f| f.has_value() && f.ftype != "user" && is_valid_code(&f.code))
+            .map(|f| format!("SELECT lower(CAST(json_extract(records.data, '$.{}') AS TEXT)) AS t", f.code))
+            .collect();
+        if cols.is_empty() { "SELECT NULL AS t".to_string() } else { cols.join(" UNION ALL ") }
+    });
     if let Some(q) = &p.q {
         for term in q.split_whitespace().take(10) {
             let t = term.to_lowercase();
+            if let Some(vt) = &visible_text {
+                wh.push(format!("EXISTS (SELECT 1 FROM ({vt}) WHERE t LIKE ? ESCAPE '\\')"));
+                params.push(Sql::Text(like_pattern(&t)));
+            }
             // FTS5 trigram は ESCAPE 付きの LIKE を索引化できないため、特殊文字を含む語だけ ESCAPE を使う
             if t.contains(['%', '_', '\\']) {
                 wh.push("records.id IN (SELECT rowid FROM records_fts WHERE body LIKE ? ESCAPE '\\')".into());
@@ -379,7 +404,7 @@ pub fn build_query(
     }
     let order_sql = match sort {
         Some((f, d)) => {
-            let (e, k) = target(app, &f)?;
+            let (e, k) = target(if sort_from_shared_view && p.sort.as_deref().map(|s| s.is_empty()).unwrap_or(true) { app } else { &vapp }, &f)?;
             if k == Kind::Arr {
                 return Err(bad("このフィールドでは並び替えできません"));
             }
@@ -390,7 +415,7 @@ pub fn build_query(
     };
     // 件数の高速化: 条件が「複数値フィールド（チェックボックス・ユーザー・作業者）= 値」の1つだけで、
     // 閲覧範囲の制限も検索語もなければ、索引表 record_multi だけで数えられる（本体の行を1件ずつ確かめない）
-    let active: Vec<&Condition> = conds.iter().filter(|c| !c.field.is_empty()).collect();
+    let active: Vec<&Condition> = view_conds.iter().chain(conds.iter()).filter(|c| !c.field.is_empty()).collect();
     let default_order = order_sql == "records.id DESC";
     let fast_count = match (&access, active.as_slice(), &p.q) {
         (Access::All, [c], None) if c.op == "eq" && is_multi_field(app, &c.field) => Some((
@@ -516,6 +541,39 @@ pub fn normalize_one(f: &Field, raw: Option<&Value>) -> Result<Value, String> {
                 .map(|d| Value::String(d.format("%Y-%m-%dT%H:%M").to_string()))
                 .ok_or_else(|| "日時は YYYY-MM-DD HH:MM 形式で入力してください".into())
         }
+        "link" | "email" | "phone" | "autonumber" => {
+            let s = match raw {
+                Value::Null => String::new(),
+                Value::String(s) => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => return Err("文字列を入力してください".into()),
+            };
+            if s.chars().count() > 1_000 {
+                return Err("1000文字以内で入力してください".into());
+            }
+            if s.is_empty() {
+                return Ok(Value::String(s));
+            }
+            let ok = match f.ftype.as_str() {
+                "link" => (s.starts_with("https://") || s.starts_with("http://")) && !s.contains(char::is_whitespace),
+                "email" => {
+                    let mut it = s.splitn(2, '@');
+                    let (a, b) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+                    !a.is_empty() && b.contains('.') && !b.starts_with('.') && !b.ends_with('.') && !s.contains(char::is_whitespace) && !b.contains('@')
+                }
+                "phone" => s.chars().all(|c| c.is_ascii_digit() || "+-() ".contains(c)) && s.chars().any(|c| c.is_ascii_digit()),
+                _ => true,
+            };
+            if !ok {
+                return Err(match f.ftype.as_str() {
+                    "link" => "http:// または https:// から始まる URL を入力してください",
+                    "email" => "メールアドレスの形式が正しくありません",
+                    _ => "電話番号は数字と + - ( ) で入力してください",
+                }
+                .into());
+            }
+            Ok(Value::String(s))
+        }
         "radio" | "dropdown" => {
             let s = as_str(raw)?;
             if !s.is_empty() && !f.options.contains(&s) {
@@ -636,7 +694,21 @@ pub fn prepare_values(
     let mut errs: Vec<FieldError> = Vec::new();
     let has_err = |errs: &Vec<FieldError>, code: &str| errs.iter().any(|e| e.field == code);
 
-    for f in app.fields.iter().filter(|f| f.has_value() && f.ftype != "calc") {
+    // 項目単位の権限: 編集できない項目への入力は受け取らない（既存の値・初期値のまま）
+    let fp = FieldPerms::compute(&sc.actor, app, &perm::compute(&sc.actor, app));
+    let filtered: Map<String, Value>;
+    let input = if fp.is_empty() {
+        input
+    } else {
+        filtered = input
+            .iter()
+            .filter(|(k, _)| !fp.hidden.contains(*k) && !fp.readonly.contains(*k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        &filtered
+    };
+
+    for f in app.fields.iter().filter(|f| f.has_value() && !f.is_computed()) {
         if f.ftype == "table" {
             let raw = match input.get(&f.code) {
                 Some(v) => v.clone(),
@@ -724,6 +796,12 @@ pub fn prepare_values(
             errs.push(FieldError::new(&f.code, "参照先のキーフィールドが存在しません"));
             continue;
         };
+        // 参照先で見せていない項目の値はコピーさせない
+        let src_fp = FieldPerms::compute(&sc.actor, &src, &perm::compute(&sc.actor, &src));
+        if src_fp.hidden.contains(&l.key_field) || l.copies.iter().any(|cp| src_fp.hidden.contains(&cp.from)) {
+            errs.push(FieldError::new(&f.code, "参照先アプリに閲覧権限のない項目があります"));
+            continue;
+        }
         let (expr, val) = if kf.is_number() {
             match key.parse::<f64>() {
                 Ok(n) => (format!("CAST(json_extract(records.data, '$.{}') AS REAL)", kf.code), Sql::Real(n)),
@@ -762,6 +840,16 @@ pub fn prepare_values(
         }
     }
 
+    // 自動採番: 登録時に採番し、以後は変えない（採番前からあるレコードは次の保存時に採番）
+    for f in app.fields.iter().filter(|f| f.ftype == "autonumber") {
+        let current = existing.and_then(|r| r.data.get(&f.code)).filter(|v| !is_empty_value(v)).cloned();
+        let v = match current {
+            Some(v) => v,
+            None => Value::String(next_autonumber(c, &sc.tid, app.id, f)?),
+        };
+        out.insert(f.code.clone(), v);
+    }
+
     // 計算フィールド（定義順に評価。前の計算結果も参照可能）
     for f in app.fields.iter().filter(|f| f.ftype == "calc") {
         let v = f
@@ -778,8 +866,14 @@ pub fn prepare_values(
         out.insert(f.code.clone(), v);
     }
 
-    // 必須
-    for f in app.fields.iter().filter(|f| f.has_value() && f.required && f.ftype != "calc") {
+    // 必須（表示条件を満たさず隠れている項目は対象外）
+    let status = existing.and_then(|r| r.status.as_deref());
+    for f in app
+        .fields
+        .iter()
+        .filter(|f| f.has_value() && f.required && !f.is_computed())
+        .filter(|f| f.show_if.as_ref().map(|c| eval_condition(app, &out, status, c)).unwrap_or(true))
+    {
         if !has_err(&errs, &f.code) && out.get(&f.code).map(is_empty_value).unwrap_or(true) {
             errs.push(FieldError::new(&f.code, "必須項目です"));
         }
@@ -810,6 +904,27 @@ pub fn prepare_values(
         return Err(AppError::Validation(errs));
     }
     Ok(out)
+}
+
+/// 自動採番の次の値（呼び出し側のトランザクション内で数える。保存に失敗すれば番号も戻る）
+fn next_autonumber(c: &Connection, tid: &str, aid: i64, f: &Field) -> AppResult<String> {
+    let today = chrono::Local::now().date_naive();
+    let prefix = f
+        .prefix
+        .as_deref()
+        .unwrap_or("")
+        .replace("{YYYY}", &today.format("%Y").to_string())
+        .replace("{YY}", &today.format("%y").to_string())
+        .replace("{MM}", &today.format("%m").to_string())
+        .replace("{DD}", &today.format("%d").to_string());
+    let n: i64 = c.query_row(
+        "INSERT INTO autonumbers (tenant_id, app_id, code, prefix, value) VALUES (?1, ?2, ?3, ?4, 1)
+         ON CONFLICT (tenant_id, app_id, code, prefix) DO UPDATE SET value = value + 1 RETURNING value",
+        params![tid, aid, f.code, prefix],
+        |r| r.get(0),
+    )?;
+    let digits = f.digits.unwrap_or(5).clamp(1, 12) as usize;
+    Ok(format!("{prefix}{n:0digits$}"))
 }
 
 fn search_text(app: &AppRow, values: &Map<String, Value>) -> String {
@@ -1048,7 +1163,10 @@ fn detail_json(app: &AppRow, perms: &AppPerms, rec: &RecordRow, actor: &Actor) -
     } else {
         vec![]
     };
-    json!({"record": rec.to_json(), "actions": actions, "perms": perms})
+    let fp = FieldPerms::compute(actor, app, perms);
+    let mut shown = rec.clone();
+    fp.redact(&mut shown.data);
+    json!({"record": shown.to_json(), "actions": actions, "perms": perms, "field_perms": fp.to_json()})
 }
 
 // ============================================================
@@ -1105,8 +1223,15 @@ pub async fn list(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>, Query(p):
                     rows
                 }
             };
+            let fp = FieldPerms::compute(&actor, &app, &perms);
             Ok(json!({
-                "records": rows.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+                "records": rows
+                    .into_iter()
+                    .map(|mut r| {
+                        fp.redact(&mut r.data);
+                        r.to_json()
+                    })
+                    .collect::<Vec<_>>(),
                 "total": total, "limit": limit, "offset": offset, "perms": perms,
             }))
         })
@@ -1484,15 +1609,18 @@ pub async fn history(ctx: TenantCtx, Path((_, aid, rid)): Path<(String, i64, i64
     let v = ctx
         .db
         .read(move |c| {
-            visible_record(c, &tid, &actor, aid, rid)?;
+            let (app, perms, _) = visible_record(c, &tid, &actor, aid, rid)?;
+            let fp = FieldPerms::compute(&actor, &app, &perms);
             let mut s = c.prepare(
                 "SELECT id, user_id, action, detail, created_at FROM record_history WHERE tenant_id = ?1 AND app_id = ?2 AND record_id = ?3 ORDER BY id DESC LIMIT 200",
             )?;
             let rows = s
                 .query_map(params![tid, aid, rid], |r| {
                     let d: String = r.get(3)?;
+                    let mut detail = serde_json::from_str::<Value>(&d).unwrap_or(json!({}));
+                    fp.redact_history(&mut detail);
                     Ok(json!({"id": r.get::<_, i64>(0)?, "user_id": r.get::<_, String>(1)?, "action": r.get::<_, String>(2)?,
-                        "detail": serde_json::from_str::<Value>(&d).unwrap_or(json!({})), "created_at": r.get::<_, String>(4)?}))
+                        "detail": detail, "created_at": r.get::<_, String>(4)?}))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
@@ -1506,17 +1634,55 @@ pub async fn history(ctx: TenantCtx, Path((_, aid, rid)): Path<(String, i64, i64
 #[derive(Deserialize)]
 pub struct AggParams {
     group_by: String,
+    /// 2つ目の軸（クロス集計の列）
+    #[serde(default)]
+    group_by2: Option<String>,
     #[serde(default)]
     sum: Option<String>,
+    /// sum | avg | max | min（既定 sum。sum が指定されたときだけ使う）
+    #[serde(default)]
+    agg: Option<String>,
     /// day | month | year（日付系のみ）
     #[serde(default)]
     unit: Option<String>,
+    #[serde(default)]
+    unit2: Option<String>,
     #[serde(default)]
     view: Option<i64>,
     #[serde(default)]
     filters: Option<String>,
     #[serde(default)]
     q: Option<String>,
+}
+
+/// 集計の軸 → (SELECT に置く式, FROM に足す json_each, 日付軸か)
+fn agg_axis(app: &AppRow, code: &str, unit: Option<&str>, alias: &str) -> AppResult<(String, String, bool)> {
+    let (e, kind) = target(app, code)?;
+    let date_like = code == "$created_at"
+        || code == "$updated_at"
+        || app.field(code).map(|f| f.ftype == "date" || f.ftype == "datetime").unwrap_or(false);
+    Ok(if kind == Kind::Arr {
+        (format!("{alias}.value"), format!(", json_each({e}) AS {alias}"), false)
+    } else if date_like {
+        let len = match unit {
+            Some("year") => 4,
+            Some("day") => 10,
+            _ => 7,
+        };
+        (format!("substr({e}, 1, {len})"), String::new(), true)
+    } else {
+        (e, String::new(), false)
+    })
+}
+
+fn sql_to_json(k: Sql) -> Value {
+    match k {
+        Sql::Null => Value::Null,
+        Sql::Integer(i) => json!(i),
+        Sql::Real(f) => json!(f),
+        Sql::Text(t) => json!(t),
+        Sql::Blob(_) => Value::Null,
+    }
 }
 
 pub async fn aggregate(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>, Query(p): Query<AggParams>) -> AppResult<Json<Value>> {
@@ -1531,52 +1697,59 @@ pub async fn aggregate(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>, Quer
             }
             let lp = ListParams { q: p.q, filters: p.filters, view: p.view, ..Default::default() };
             let b = build_query(c, &tid, &app, &actor, &perms, &lp)?;
-            let (e, kind) = target(&app, &p.group_by)?;
-            let mut join = String::new();
-            let date_like = p.group_by == "$created_at"
-                || p.group_by == "$updated_at"
-                || app.field(&p.group_by).map(|f| f.ftype == "date" || f.ftype == "datetime").unwrap_or(false);
-            let key = if kind == Kind::Arr {
-                join = format!(", json_each({e}) AS j");
-                "j.value".to_string()
-            } else if date_like {
-                match p.unit.as_deref() {
-                    Some("year") => format!("substr({e}, 1, 4)"),
-                    Some("day") => format!("substr({e}, 1, 10)"),
-                    _ => format!("substr({e}, 1, 7)"),
-                }
-            } else {
-                e
+            // 集計の軸・集計値は見せてよい項目だけ
+            let app = FieldPerms::compute(&actor, &app, &perms).visible_app(&app);
+            let (key, join, date_like) = agg_axis(&app, &p.group_by, p.unit.as_deref(), "j")?;
+            let second = match p.group_by2.as_deref().filter(|s| !s.is_empty()) {
+                Some(g2) => Some(agg_axis(&app, g2, p.unit2.as_deref(), "j2")?),
+                None => None,
             };
-            let sum = match p.sum.as_deref().filter(|s| !s.is_empty()) {
+            let func = match p.agg.as_deref().unwrap_or("sum") {
+                "sum" => "SUM",
+                "avg" => "AVG",
+                "max" => "MAX",
+                "min" => "MIN",
+                _ => return Err(bad("集計方法が不正です")),
+            };
+            let value = match p.sum.as_deref().filter(|s| !s.is_empty()) {
                 Some(s) => {
                     let (se, sk) = target(&app, s)?;
                     if sk != Kind::Num {
-                        return Err(bad("合計できるのは数値フィールドのみです"));
+                        return Err(bad("集計できるのは数値フィールドのみです"));
                     }
-                    format!("SUM({se})")
+                    format!("{func}({se})")
                 }
                 None => "NULL".into(),
             };
-            let order = if date_like { "k ASC" } else { "2 DESC" };
-            let sql = format!(
-                "SELECT {key} AS k, COUNT(*), {sum} FROM records{join} WHERE {} GROUP BY k ORDER BY {order} LIMIT 200",
-                b.where_sql
-            );
-            let mut s = c.prepare(&sql)?;
-            let rows = s
-                .query_map(params_from_iter(b.params.iter()), |r| {
-                    let k: rusqlite::types::Value = r.get(0)?;
-                    let key = match k {
-                        Sql::Null => Value::Null,
-                        Sql::Integer(i) => json!(i),
-                        Sql::Real(f) => json!(f),
-                        Sql::Text(t) => json!(t),
-                        Sql::Blob(_) => Value::Null,
-                    };
-                    Ok(json!({"key": key, "count": r.get::<_, i64>(1)?, "sum": r.get::<_, Option<f64>>(2)?}))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
+            let rows = match second {
+                None => {
+                    let order = if date_like { "k ASC" } else { "2 DESC" };
+                    let sql = format!(
+                        "SELECT {key} AS k, COUNT(*), {value} FROM records{join} WHERE {} GROUP BY k ORDER BY {order} LIMIT 200",
+                        b.where_sql
+                    );
+                    let mut s = c.prepare(&sql)?;
+                    let rows = s
+                        .query_map(params_from_iter(b.params.iter()), |r| {
+                            Ok(json!({"key": sql_to_json(r.get(0)?), "count": r.get::<_, i64>(1)?, "sum": r.get::<_, Option<f64>>(2)?}))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    rows
+                }
+                Some((key2, join2, _)) => {
+                    let sql = format!(
+                        "SELECT {key} AS k, {key2} AS k2, COUNT(*), {value} FROM records{join}{join2} WHERE {} GROUP BY k, k2 ORDER BY k ASC, k2 ASC LIMIT 5000",
+                        b.where_sql
+                    );
+                    let mut s = c.prepare(&sql)?;
+                    let rows = s
+                        .query_map(params_from_iter(b.params.iter()), |r| {
+                            Ok(json!({"key": sql_to_json(r.get(0)?), "key2": sql_to_json(r.get(1)?), "count": r.get::<_, i64>(2)?, "sum": r.get::<_, Option<f64>>(3)?}))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    rows
+                }
+            };
             Ok(json!({"groups": rows}))
         })
         .await?;

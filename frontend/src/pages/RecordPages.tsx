@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
-import { del, errorMessage, get, post } from '../api'
+import { del, errorMessage, get, post, qs } from '../api'
 import { FieldValue } from '../components/fields'
-import { initialValues, RecordForm, sections } from '../components/RecordForm'
+import { initialValues, RecordForm, sections, showIfMatches } from '../components/RecordForm'
 import { Avatar, ErrorBox, Loading, Modal, Tabs, UserChip, UserPicker } from '../components/ui'
 import { fmtDateTime, fmtRelative, recordTitle } from '../format'
 import { confirmDialog, toast } from '../feedback'
@@ -10,21 +10,34 @@ import { isTyping } from '../keys'
 import { navigate } from '../router'
 import { listContext, rememberApp } from '../theme'
 import { useSession, useTenant } from '../session'
-import type { AppDef, RecordDetail as Detail, Values } from '../types'
+import type { AppDef, RecordData, RecordDetail as Detail, Values } from '../types'
 
 /** 前回の内容を引き継ぐときに持ち越さない項目（日付・日時・添付・自動入力のある項目） */
 function carryOver(app: AppDef, values: Values): Values {
   const out: Values = {}
   for (const f of app.fields) {
     // 日付・添付・長文（その日だけの成果や上長コメント）は引き継がない。現場・部署・作業明細など毎回似る項目だけ
-    if (['section', 'calc', 'date', 'datetime', 'file', 'textarea', 'richtext'].includes(f.type)) continue
+    if (['section', 'related', 'calc', 'date', 'datetime', 'file', 'textarea', 'richtext'].includes(f.type)) continue
     if (typeof f.default === 'string' && f.default.startsWith('$')) continue
     if (f.code in values) out[f.code] = values[f.code]
   }
   return out
 }
 
-export function RecordNew({ aid, copyFrom }: { aid: number; copyFrom?: number }) {
+/** 関連レコード一覧の「＋ 追加」から渡される初期値（JSON。存在する入力項目だけ使う） */
+function parsePrefill(app: AppDef, raw?: string): Values {
+  if (!raw) return {}
+  try {
+    const v = JSON.parse(raw)
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {}
+    const codes = new Set(app.fields.filter((f) => !['section', 'related', 'calc', 'autonumber', 'file', 'table'].includes(f.type)).map((f) => f.code))
+    return Object.fromEntries(Object.entries(v).filter(([k]) => codes.has(k)))
+  } catch {
+    return {}
+  }
+}
+
+export function RecordNew({ aid, copyFrom, prefill }: { aid: number; copyFrom?: number; prefill?: string }) {
   const { tid } = useTenant()
   const { me } = useSession()
   const meId = me?.user.id
@@ -39,14 +52,14 @@ export function RecordNew({ aid, copyFrom }: { aid: number; copyFrom?: number })
       let from: Values | undefined
       if (copyFrom) from = (await get<Detail>(`/t/${tid}/apps/${aid}/records/${copyFrom}`)).record.values
       setApp(a)
-      setInit(initialValues(a, from, meId))
+      setInit({ ...initialValues(a, from, meId), ...parsePrefill(a, prefill) })
       // 自分の直近のレコード（「前回の内容から入力」用）
       if (!copyFrom) {
         const r = await get(`/t/${tid}/apps/${aid}/records?limit=1&filters=${encodeURIComponent(JSON.stringify([{ field: '$created_by', op: 'eq', value: '$me' }]))}`)
         setLastId(r.records[0]?.id ?? null)
       }
     })().catch((e) => setError(errorMessage(e)))
-  }, [tid, aid, copyFrom, meId])
+  }, [tid, aid, copyFrom, meId, prefill])
   if (error) return <ErrorBox error={error} />
   if (!app || !init) return <Loading />
 
@@ -116,6 +129,15 @@ interface HistoryItem {
   created_at: string
 }
 
+/** 関連レコード一覧（表示専用フィールド）の取得結果 */
+interface RelState {
+  app: AppDef | null
+  records: RecordData[]
+  total: number
+  error: string | null
+  noValue?: boolean
+}
+
 export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
   const { tid, refreshUnread } = useTenant()
   const [app, setApp] = useState<AppDef | null>(null)
@@ -131,7 +153,7 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
   useEffect(() => {
     get(`/t/${tid}/apps/${aid}/manual-automations`)
       .then((r) => setManual(r.automations))
-      .catch(() => setManual([]))
+      .catch((e) => setError(errorMessage(e)))
   }, [tid, aid])
   const runManual = async (a: { id: number; name: string }) => {
     setRunning(a.id)
@@ -188,6 +210,44 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
     window.addEventListener('keydown', on)
     return () => window.removeEventListener('keydown', on)
   }, [tid, aid, d, editing, nextId, prevId])
+
+  // 関連レコード一覧（表示専用）: このアプリのフィールドの値で参照先アプリのレコードを絞り込んで取得する
+  const [relData, setRelData] = useState<Record<string, RelState>>({})
+  useEffect(() => {
+    if (!app || !d) return
+    const rels = app.fields.filter((f) => f.type === 'related' && f.related)
+    if (!rels.length) return
+    let on = true
+    ;(async () => {
+      for (const f of rels) {
+        const cfg = f.related!
+        const v = d.record.values[cfg.this_field]
+        if (v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0)) {
+          if (on) setRelData((p) => ({ ...p, [f.code]: { app: null, records: [], total: 0, error: null, noValue: true } }))
+          continue
+        }
+        try {
+          const [ta, res] = await Promise.all([
+            get<AppDef>(`/t/${tid}/apps/${cfg.app_id}`),
+            get<{ records: RecordData[]; total: number }>(
+              `/t/${tid}/apps/${cfg.app_id}/records${qs({
+                filters: [{ field: cfg.match_field, op: 'eq', value: v }],
+                limit: cfg.limit ?? 10,
+                sort: cfg.sort,
+                order: cfg.order,
+              })}`,
+            ),
+          ])
+          if (on) setRelData((p) => ({ ...p, [f.code]: { app: ta, records: res.records, total: res.total, error: null } }))
+        } catch (e) {
+          if (on) setRelData((p) => ({ ...p, [f.code]: { app: null, records: [], total: 0, error: errorMessage(e) } }))
+        }
+      }
+    })()
+    return () => {
+      on = false
+    }
+  }, [app, d, tid])
 
   if (error && !d) return <ErrorBox error={error} />
   if (!app || !d) return <Loading />
@@ -290,6 +350,9 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
         </h1>
         {!editing && (
           <div className="row wrap">
+            <button className="btn ghost" onClick={() => window.print()} title="このレコードを印刷します（A4）">
+              <Icon name="print" size={16} /> 印刷
+            </button>
             {manual.map((a) => (
               <button key={a.id} className="btn auto-btn" onClick={() => runManual(a)} disabled={running !== null} title={a.description || '自動化を実行'}>
                 <Icon name="zap" size={15} /> {running === a.id ? '実行中…' : a.name}
@@ -346,6 +409,7 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
               initial={initialValues(app, r.values)}
               recordId={r.id}
               revision={r.revision}
+              status={r.status}
               onSaved={(nd) => {
                 setD(nd)
                 setEditing(false)
@@ -356,11 +420,18 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
             />
           ) : (
             <>
-              {sections(app.fields).map((s, i) => (
+              <div className="print-only print-header">
+                <b>
+                  {app.icon || '📄'} {app.name}　#{r.id}
+                </b>
+                <div>{title}</div>
+                <div className="muted small">印刷日: {new Date().toLocaleDateString('ja-JP')}</div>
+              </div>
+              {sections(app.fields.filter((f) => f.type !== 'related')).map((s, i) => (
                 <div key={i} className="form-section">
                   {s.title && <h3 className="section-title">{s.title}</h3>}
                   <dl className="detail-grid">
-                    {s.fields.map((f) => (
+                    {s.fields.filter((f) => showIfMatches(app, f.show_if, r.values, r.status)).map((f) => (
                       <div key={f.code} className={'detail-item' + (f.width === 'half' ? ' half' : '')}>
                         <dt>{f.label}</dt>
                         <dd>
@@ -371,6 +442,61 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
                   </dl>
                 </div>
               ))}
+              {app.fields
+                .filter((f) => f.type === 'related' && f.related)
+                .map((f) => {
+                  const cfg = f.related!
+                  const st = relData[f.code]
+                  const listHref = `#/t/${tid}/apps/${cfg.app_id}?filters=${encodeURIComponent(
+                    JSON.stringify([{ field: cfg.match_field, op: 'eq', value: r.values[cfg.this_field] }]),
+                  )}`
+                  const cols = (st?.app?.fields ?? []).filter((tf) => cfg.show_fields.includes(tf.code))
+                  return (
+                    <div key={f.code} className="form-section">
+                      <h3 className="section-title">{f.label}</h3>
+                      {!st ? (
+                        <p className="muted small">読み込み中…</p>
+                      ) : st.noValue ? (
+                        <p className="muted small">（値が未入力）</p>
+                      ) : st.error ? (
+                        <p className="muted small">{st.error}</p>
+                      ) : st.records.length === 0 ? (
+                        <p className="muted small">該当するレコードはありません</p>
+                      ) : (
+                        <>
+                          <table className="table records">
+                            <thead>
+                              <tr>
+                                <th>#</th>
+                                {cols.map((tf) => (
+                                  <th key={tf.code}>{tf.label}</th>
+                                ))}
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {st.records.map((rec) => (
+                                <tr key={rec.id}>
+                                  <td>
+                                    <a href={`#/t/${tid}/apps/${cfg.app_id}/records/${rec.id}`}>#{rec.id}</a>
+                                  </td>
+                                  {cols.map((tf) => (
+                                    <td key={tf.code}>
+                                      <FieldValue field={tf} value={rec.values[tf.code]} />
+                                    </td>
+                                  ))}
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                          <div className="row wrap small no-print" style={{ marginTop: 6 }}>
+                            <a href={listHref}>すべて表示{st.total > st.records.length ? `（全${st.total}件）` : ''}</a>
+                            <a href={`#/t/${tid}/apps/${cfg.app_id}/records/new?prefill=${encodeURIComponent(JSON.stringify({ [cfg.match_field]: r.values[cfg.this_field] }))}`}>＋ 追加</a>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )
+                })}
               <MetaLine r={r} />
             </>
           )}
@@ -384,7 +510,7 @@ export function RecordDetailPage({ aid, rid }: { aid: number; rid: number }) {
               key={reloadKey}
               canEdit={!!d.perms.edit}
               onChanged={() => {
-                load().catch(() => {})
+                load().catch((e) => setError(errorMessage(e)))
                 setReloadKey((k) => k + 1)
               }}
             />}
@@ -411,6 +537,7 @@ function Comments({ aid, rid }: { aid: number; rid: number }) {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const load = useCallback(() => {
+    setError(null)
     get(`/t/${tid}/apps/${aid}/records/${rid}/comments`)
       .then((r) => setList(r.comments))
       .catch((e) => setError(errorMessage(e)))
@@ -440,9 +567,9 @@ function Comments({ aid, rid }: { aid: number; rid: number }) {
           <button className="btn small primary" disabled={busy || !body.trim()}>投稿</button>
         </div>
       </form>
-      <ErrorBox error={error} />
+      <ErrorBox error={error} onRetry={load} />
       {list === null ? (
-        <Loading />
+        !error && <Loading />
       ) : list.length === 0 ? (
         <p className="muted small">コメントはまだありません</p>
       ) : (
@@ -478,11 +605,15 @@ function History({ app, aid, rid, canEdit, onChanged }: { app: AppDef; aid: numb
     }
   }
   const [list, setList] = useState<HistoryItem[] | null>(null)
-  useEffect(() => {
+  const [error, setError] = useState<string | null>(null)
+  const load = useCallback(() => {
+    setError(null)
     get(`/t/${tid}/apps/${aid}/records/${rid}/history`)
       .then((r) => setList(r.history))
-      .catch(() => setList([]))
+      .catch((e) => setError(errorMessage(e)))
   }, [tid, aid, rid])
+  useEffect(load, [load])
+  if (error && !list) return <ErrorBox error={error} onRetry={load} />
   if (!list) return <Loading />
   const label = (code: string) => app.fields.find((f) => f.code === code)?.label ?? code
   const show = (code: string, v: any): string => {

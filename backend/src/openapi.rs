@@ -54,8 +54,22 @@ const EPS: &[Ep] = &[
     Ep("post", "/t/{tid}/apps/{aid}/ai/query", "AI", "自然文を絞り込み条件に変換", None),
     Ep("post", "/t/{tid}/ai/chat", "AI", "AI アシスタント（messages。ツールを使って検索・集計・登録・更新）", None),
     Ep("get", "/t/{tid}/ai/logs", "AI", "AI の呼び出しログ（管理者）", None),
+    Ep("post", "/me/totp/setup", "アカウント", "2段階認証セットアップ（secret と otpauth URI を発行）", None),
+    Ep("post", "/me/totp/enable", "アカウント", "2段階認証を有効化（code。リカバリコード8件を一度だけ返す）", None),
+    Ep("post", "/me/totp/disable", "アカウント", "2段階認証を無効化（password, code）", None),
+    Ep("get", "/me/sessions", "アカウント", "セッション一覧（トークン自体は返さない）", None),
+    Ep("delete", "/me/sessions/{id}", "アカウント", "セッションを1件取り消す", None),
+    Ep("post", "/me/sessions/revoke-others", "アカウント", "現在のセッション以外を取り消す", None),
+    Ep("delete", "/me", "アカウント", "アカウントを削除（password。唯一のオーナーの組織がある場合は不可）", None),
+    Ep("delete", "/t/{tid}", "組織", "組織を削除（オーナーのみ。confirm_name と password）", None),
+    Ep("get", "/t/{tid}/tokens", "組織", "API トークン一覧（expires_at を含む）", None),
+    Ep("post", "/t/{tid}/tokens", "組織", "API トークンを発行（expires_in_days: 30/90/365/null）", None),
     Ep("get", "/t/{tid}/members", "組織", "メンバー一覧", None),
     Ep("get", "/t/{tid}/notifications", "組織", "通知一覧", None),
+    Ep("get", "/t/{tid}/audit-logs.csv", "組織", "監査ログ CSV 出力（管理者）", None),
+    Ep("post", "/t/{tid}/admin/backup", "管理", "今すぐバックアップを作成（管理者。添付ファイルは含まない）", None),
+    Ep("get", "/t/{tid}/admin/backups", "管理", "バックアップ一覧（管理者）", None),
+    Ep("get", "/t/{tid}/admin/backups/{name}", "管理", "バックアップをダウンロード（管理者）", None),
     Ep("post", "/mcp", "MCP", "MCP（JSON-RPC 2.0, Streamable HTTP）", None),
 ];
 
@@ -67,7 +81,7 @@ pub fn spec(base_url: &str) -> Value {
             .filter(|s| s.starts_with('{'))
             .map(|s| {
                 let name = s.trim_matches(|c| c == '{' || c == '}');
-                json!({"name": name, "in": "path", "required": true, "schema": {"type": if matches!(name, "tid" | "token") { "string" } else { "integer" }}})
+                json!({"name": name, "in": "path", "required": true, "schema": {"type": if matches!(name, "tid" | "token" | "name") { "string" } else { "integer" }}})
             })
             .collect();
         let mut op = json!({"tags": [tag], "summary": summary, "parameters": params, "responses": {"200": {"description": "OK", "content": {"application/json": {}}}, "4XX": {"$ref": "#/components/responses/Error"}}});

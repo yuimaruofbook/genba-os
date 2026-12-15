@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { ApiError, get, setCsrf, setUnauthorizedHandler } from './api'
+import { ApiError, errorMessage, get, setCsrf, setUnauthorizedHandler } from './api'
 import type { AppSummary, Group, Me, Member } from './types'
 
 interface SessionCtx {
@@ -61,7 +61,11 @@ interface TenantCtx {
   refreshUnread: () => void
   /** サイドバー等で使うアプリ一覧 */
   apps: AppSummary[] | null
+  /** アプリ一覧の読み込み失敗（空一覧と区別してエラー＋再試行を表示する） */
+  appsError: string | null
   reloadApps: () => Promise<void>
+  /** メンバー・グループの読み込み失敗（Shell でエラー＋再試行を表示する） */
+  tenantError: string | null
   /** AI 連携が使えるか（管理 → AI 設定） */
   aiEnabled: boolean
   reloadTenant: () => Promise<void>
@@ -77,11 +81,14 @@ export function TenantProvider({ tid, children }: { tid: string; children: React
   const role = me?.tenants.find((t) => t.id === tid)?.role ?? 'member'
 
   const [apps, setApps] = useState<AppSummary[] | null>(null)
+  const [appsError, setAppsError] = useState<string | null>(null)
   const reloadApps = useCallback(async () => {
+    setAppsError(null)
     try {
       setApps((await get(`/t/${tid}/apps`)).apps)
-    } catch {
-      setApps([])
+    } catch (e) {
+      // 空一覧と混同させない: 失敗を appsError に残し、呼び出し側で再試行を表示する
+      setAppsError(errorMessage(e))
     }
   }, [tid])
   useEffect(() => {
@@ -100,10 +107,18 @@ export function TenantProvider({ tid, children }: { tid: string; children: React
     reloadTenant()
   }, [reloadTenant])
 
+  const [tenantError, setTenantError] = useState<string | null>(null)
   const reload = useCallback(async () => {
-    const [m, g] = await Promise.all([get(`/t/${tid}/members`), get(`/t/${tid}/groups`)])
-    setMembers(m.members)
-    setGroups(g.groups)
+    setTenantError(null)
+    try {
+      const [m, g] = await Promise.all([get(`/t/${tid}/members`), get(`/t/${tid}/groups`)])
+      setMembers(m.members)
+      setGroups(g.groups)
+    } catch (e) {
+      // 呼び出し側の catch に加え、Shell のバナーでも再試行できるよう残す
+      setTenantError(errorMessage(e))
+      throw e
+    }
   }, [tid])
 
   const refreshUnread = useCallback(() => {
@@ -113,6 +128,7 @@ export function TenantProvider({ tid, children }: { tid: string; children: React
   }, [tid])
 
   useEffect(() => {
+    // 失敗時は tenantError（Shell のバナー＋再試行）で表示されるため、ここでは握りつぶしてよい
     reload().catch(() => {})
     refreshUnread()
     const t = setInterval(refreshUnread, 60_000)
@@ -134,10 +150,12 @@ export function TenantProvider({ tid, children }: { tid: string; children: React
       refreshUnread,
       apps,
       reloadApps,
+      appsError,
+      tenantError,
       aiEnabled,
       reloadTenant,
     }
-  }, [tid, role, members, groups, reload, unread, refreshUnread, apps, reloadApps, aiEnabled, reloadTenant])
+  }, [tid, role, members, groups, reload, unread, refreshUnread, apps, reloadApps, appsError, tenantError, aiEnabled, reloadTenant])
 
   return <TCtx.Provider value={value}>{children}</TCtx.Provider>
 }

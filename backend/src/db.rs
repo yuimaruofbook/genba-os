@@ -41,27 +41,30 @@ struct DbInner {
 
 static CLOCK: AtomicU64 = AtomicU64::new(0);
 
-fn configure(conn: &Connection) -> rusqlite::Result<()> {
+fn configure(conn: &Connection, synchronous_full: bool) -> rusqlite::Result<()> {
     conn.busy_timeout(Duration::from_secs(5))?;
+    let synchronous = if synchronous_full { "FULL" } else { "NORMAL" };
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; \
-         PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA mmap_size=268435456;",
+        &format!(
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous={synchronous}; \
+             PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA mmap_size=268435456;"
+        ),
     )?;
     Ok(())
 }
 
 impl Db {
-    fn open(path: &Path, migrations: &[&str], readers: usize) -> rusqlite::Result<Self> {
+    fn open(path: &Path, migrations: &[&str], readers: usize, synchronous_full: bool, data_root: &Path) -> AppResult<Self> {
         let mut conn = Connection::open(path)?;
-        configure(&conn)?;
-        migrate(&mut conn, migrations)?;
+        configure(&conn, synchronous_full)?;
+        migrate(&mut conn, migrations, path, data_root)?;
         let mut rs = Vec::with_capacity(readers);
         for _ in 0..readers {
             let r = Connection::open_with_flags(
                 path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
-            configure(&r)?;
+            configure(&r, synchronous_full)?;
             r.execute_batch("PRAGMA query_only=1;")?;
             rs.push(Mutex::new(r));
         }
@@ -123,11 +126,90 @@ impl Db {
     }
 }
 
-fn migrate(conn: &mut Connection, migrations: &[&str]) -> rusqlite::Result<()> {
+/// Snapshot the DB to {data}/backups/pre-migrate/{stem}-v{old}.sqlite3 before
+/// applying pending migrations (keep newest 5 per DB).
+fn pre_migrate_snapshot(conn: &Connection, db_path: &Path, data_root: &Path, old: i64) -> AppResult<()> {
+    let stem = db_path.file_stem().and_then(|s| s.to_str()).unwrap_or("db");
+    let dir = data_root.join("backups").join("pre-migrate");
+    std::fs::create_dir_all(&dir)?;
+    let dest = dir.join(format!("{stem}-v{old}.sqlite3"));
+    // 既存ファイルが途中で死んだ部分コピーでない場合だけ再利用する（SQLiteヘッダを確認）
+    let existing_ok = std::fs::File::open(&dest)
+        .and_then(|mut f| {
+            use std::io::Read;
+            let mut buf = [0u8; 16];
+            f.read_exact(&mut buf).map(|_| buf == *b"SQLite format 3\0")
+        })
+        .unwrap_or(false);
+    if !existing_ok {
+        if dest.exists() {
+            let _ = std::fs::remove_file(&dest);
+        }
+        // 一時名に書いてから rename する（途中で死んでも部分コピーが完成品として残らない）
+        let tmp = dir.join(format!("{stem}-v{old}.sqlite3.tmp{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let sql_path = tmp.display().to_string().replace('\'', "''");
+        if let Err(e) = conn.execute_batch(&format!("VACUUM INTO '{sql_path}'")) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&tmp, &dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let prefix = format!("{stem}-v");
+        let mut entries: Vec<(PathBuf, std::time::SystemTime)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&prefix) && name.ends_with(".sqlite3") {
+                    e.metadata().ok().and_then(|m| m.modified().ok()).map(|t| (e.path(), t))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| b.1.cmp(&a.1));
+        for (p, _) in entries.into_iter().skip(5) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    Ok(())
+}
+
+fn migrate(conn: &mut Connection, migrations: &[&str], db_path: &Path, data_root: &Path) -> AppResult<()> {
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v > migrations.len() as i64 {
+        return Err(AppError::Internal(format!(
+            "データベース {} のバージョン ({v}) はこのプログラムが扱える最新版 ({}) より新しいため開けません。プログラムを新しい版に更新するか、古いバックアップから復旧してください",
+            db_path.display(),
+            migrations.len()
+        )));
+    }
+    if v > 0 && (v as usize) < migrations.len() {
+        pre_migrate_snapshot(conn, db_path, data_root, v)?;
+    }
     for (i, m) in migrations.iter().enumerate().skip(v.max(0) as usize) {
         let tx = conn.transaction()?;
         tx.execute_batch(m)?;
+        // 制御DBの v4: 移行直後の invites.token_hash には旧平文トークンが入っているので、Rustでハッシュ化する（SQLではハッシュ計算できない）
+        if i == 3 {
+            let has_invites: bool = tx
+                .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='invites')", [], |r| r.get(0))
+                .unwrap_or(false);
+            if has_invites {
+                let tokens: Vec<String> = {
+                    let mut st = tx.prepare("SELECT token_hash FROM invites")?;
+                    let x = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+                    x
+                };
+                for t in tokens {
+                    tx.execute("UPDATE invites SET token_hash = ?1 WHERE token_hash = ?2", rusqlite::params![crate::util::sha256_hex(&t), t])?;
+                }
+            }
+        }
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
     }
@@ -144,10 +226,17 @@ pub struct Store {
 
 impl Store {
     /// readers: 1DBあたりの読み取り接続数 / max_open: 同時に開いておくテナントDBの上限（LRUで閉じる）
-    pub fn open(root: &Path, readers: usize, max_open: usize) -> rusqlite::Result<Self> {
+    pub fn open(root: &Path, readers: usize, max_open: usize) -> AppResult<Self> {
         std::fs::create_dir_all(root.join("tenants")).ok();
         std::fs::create_dir_all(root.join("files")).ok();
-        let control = Db::open(&root.join("control.sqlite3"), CONTROL_MIGRATIONS, readers.max(2) * 2)?;
+        std::fs::create_dir_all(root.join("backups")).ok();
+        // 制御DBは synchronous=FULL（テナントDBは WAL + NORMAL のまま）
+        let control = Db::open(&root.join("control.sqlite3"), CONTROL_MIGRATIONS, readers.max(2) * 2, true, root)?;
+        {
+            let c = control.inner.writer.lock().unwrap_or_else(|p| p.into_inner());
+            // 旧平文の TOTP シークレットをその場で暗号化する（冪等）
+            crate::secrets::encrypt_legacy_totp_in_place(&c)?;
+        }
         Ok(Store {
             root: root.to_path_buf(),
             control,
@@ -157,22 +246,28 @@ impl Store {
         })
     }
 
-    pub fn tenant(&self, tid: &str) -> AppResult<Db> {
-        if !is_valid_id(tid) {
-            return Err(AppError::NotFound);
-        }
-        if let Some(db) = self.tenants.read().unwrap_or_else(|p| p.into_inner()).get(tid) {
-            return Ok(db.clone());
-        }
+    pub fn tenant_path(&self, tid: &str) -> PathBuf {
+        self.root.join("tenants").join(format!("{tid}.sqlite3"))
+    }
+
+    fn tenant_exists_in_control(&self, tid: &str) -> bool {
+        let c = self.control.inner.writer.lock().unwrap_or_else(|p| p.into_inner());
+        c.query_row("SELECT EXISTS(SELECT 1 FROM tenants WHERE id = ?1)", [tid], |r| r.get::<_, i64>(0)).unwrap_or(0) != 0
+    }
+
+    /// ファイルを開く（無ければ作成される）＋キャッシュ登録。作成パス（create_tenant_db）と既存ファイル用に共用する
+    fn open_tenant_db(&self, tid: &str) -> AppResult<Db> {
         let mut w = self.tenants.write().unwrap_or_else(|p| p.into_inner());
         if let Some(db) = w.get(tid) {
             return Ok(db.clone());
         }
-        let path = self.root.join("tenants").join(format!("{tid}.sqlite3"));
-        let db = Db::open(&path, TENANT_MIGRATIONS, self.readers)?;
+        let path = self.tenant_path(tid);
+        let db = Db::open(&path, TENANT_MIGRATIONS, self.readers, false, &self.root)?;
         {
             let c = db.inner.writer.lock().unwrap_or_else(|p| p.into_inner());
             crate::search::ensure_all(&c, tid)?;
+            // 旧平文シークレットをその場で暗号化する（冪等）
+            crate::secrets::encrypt_legacy_in_place(&c, tid)?;
         }
         // 開いているテナントDBが上限を超えたら、最も長く使われていないものを閉じる
         // （他のリクエストが保持中の Db は Arc により使用終了まで生き続ける）
@@ -192,6 +287,36 @@ impl Store {
         Ok(db)
     }
 
+    /// 新規テナント作成時の明示的なDB作成（tenant() は既存ファイルしか開かない）
+    pub fn create_tenant_db(&self, tid: &str) -> AppResult<Db> {
+        if !is_valid_id(tid) {
+            return Err(AppError::NotFound);
+        }
+        self.open_tenant_db(tid)
+    }
+
+    pub fn tenant(&self, tid: &str) -> AppResult<Db> {
+        if !is_valid_id(tid) {
+            return Err(AppError::NotFound);
+        }
+        if let Some(db) = self.tenants.read().unwrap_or_else(|p| p.into_inner()).get(tid) {
+            return Ok(db.clone());
+        }
+        let path = self.tenant_path(tid);
+        if !path.exists() {
+            // 制御DBに存在するテナントのファイルが無い場合は、空DBを黙って作り直さずエラーにする
+            if self.tenant_exists_in_control(tid) {
+                tracing::error!(
+                    "tenant database file is missing for tenant {tid}: {} (not recreating an empty database; restore the file from backup)",
+                    path.display()
+                );
+                return Err(AppError::Internal(format!("tenant database file is missing: {tid}")));
+            }
+            return Err(AppError::NotFound);
+        }
+        self.open_tenant_db(tid)
+    }
+
     pub fn tenant_db_size(&self, tid: &str) -> u64 {
         if !is_valid_id(tid) {
             return 0;
@@ -201,6 +326,12 @@ impl Store {
 
     pub fn files_dir(&self, tid: &str) -> PathBuf {
         self.root.join("files").join(tid)
+    }
+
+    /// テナントDBをプールから閉じる（ファイル削除の前用）
+    pub fn close_tenant(&self, tid: &str) {
+        let mut w = self.tenants.write().unwrap_or_else(|p| p.into_inner());
+        w.remove(tid);
     }
 }
 
@@ -279,6 +410,54 @@ CREATE TABLE automation_hooks (
     tenant_id TEXT NOT NULL,
     automation_id INTEGER NOT NULL
 );
+"#,
+// v4: 招待トークンをハッシュで保存する。旧 token の平文は一時的に token_hash に移し、migrate() が Rust でハッシュ化する
+r#"
+CREATE TABLE invites_new (
+    token_hash TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    max_uses INTEGER NOT NULL,
+    uses INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO invites_new (token_hash, tenant_id, role, created_by, created_at, expires_at, max_uses, uses)
+    SELECT token, tenant_id, role, created_by, created_at, expires_at, max_uses, uses FROM invites;
+DROP TABLE invites;
+ALTER TABLE invites_new RENAME TO invites;
+CREATE INDEX idx_invites_tenant ON invites(tenant_id);
+"#,
+// v5: TOTP 2段階認証、セッションの user_agent / last_seen_at、APIトークンの expires_at
+r#"
+ALTER TABLE users ADD COLUMN totp_secret TEXT;
+ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN totp_last_step INTEGER;
+ALTER TABLE sessions ADD COLUMN user_agent TEXT;
+ALTER TABLE sessions ADD COLUMN last_seen_at TEXT;
+ALTER TABLE api_tokens ADD COLUMN expires_at TEXT;
+CREATE TABLE totp_recovery_codes (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_totp_recovery_user ON totp_recovery_codes(user_id);
+"#,
+ // v6: メールアドレス確認（既存ユーザーは確認済みとして扱う）
+ r#"
+ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1;
+CREATE TABLE email_verifications (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0
+);
+"#,
+ // v7: APIトークンのスコープ（write / read。既存トークンは write）
+ r#"
+ALTER TABLE api_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'write';
 "#];
 
 pub const TENANT_MIGRATIONS: &[&str] = &[r#"
@@ -552,6 +731,17 @@ CREATE TABLE connections (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX idx_connections ON connections(tenant_id, id);
+"#,
+r#"
+-- 自動採番: アプリ・項目・接頭辞（日付を展開したもの）ごとの最後の番号
+CREATE TABLE autonumbers (
+    tenant_id TEXT NOT NULL,
+    app_id INTEGER NOT NULL,
+    code TEXT NOT NULL,
+    prefix TEXT NOT NULL,
+    value INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, app_id, code, prefix)
+);
 "#];
 
 /// 監査ログを書き込む（テナントDB）

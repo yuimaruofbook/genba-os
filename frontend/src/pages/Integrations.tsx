@@ -27,13 +27,15 @@ export function loadCatalog(tid: string): Promise<Catalog> {
 export function useConnections() {
   const { tid } = useTenant()
   const [list, setList] = useState<Connection[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const reload = useCallback(() => {
+    setError(null)
     get<{ connections: Connection[] }>(`/t/${tid}/connections`)
       .then((r) => setList(r.connections))
-      .catch(() => setList([]))
+      .catch((e) => setError(errorMessage(e)))
   }, [tid])
   useEffect(reload, [reload])
-  return { list, reload }
+  return { list, reload, error }
 }
 
 /** 結果のうち、後のステップで {{steps.N.…}} として使える主な値 */
@@ -177,16 +179,20 @@ export function Integrations() {
   const { tid, isAdmin } = useTenant()
   const [catalog, setCatalog] = useState<Catalog | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const { list, reload } = useConnections()
+  const { list, reload, error: listError } = useConnections()
   const [cat, setCat] = useState('all')
   const [q, setQ] = useState('')
   const [editing, setEditing] = useState<{ def: ConnectorDef; conn?: Connection } | null>(null)
   const [trying, setTrying] = useState<Connection | null>(null)
   const [testing, setTesting] = useState<number | null>(null)
 
-  useEffect(() => {
-    loadCatalog(tid).then(setCatalog).catch((e) => setError(errorMessage(e)))
+  const loadCat = useCallback(() => {
+    setError(null)
+    loadCatalog(tid)
+      .then(setCatalog)
+      .catch((e) => setError(errorMessage(e)))
   }, [tid])
+  useEffect(loadCat, [loadCat])
 
   const defOf = (id: string) => catalog?.connectors.find((c) => c.id === id)
   const shown = useMemo(() => {
@@ -218,7 +224,8 @@ export function Integrations() {
     }
   }
 
-  if (error) return <div className="page wide"><ErrorBox error={error} /></div>
+  if (error) return <div className="page wide"><ErrorBox error={error} onRetry={loadCat} /></div>
+  if (listError && !list) return <div className="page wide"><ErrorBox error={listError} onRetry={reload} /></div>
   if (!catalog || !list) return <div className="page wide"><Loading /></div>
 
   return (
@@ -548,7 +555,7 @@ function TryModal({ conn, onClose }: { conn: Connection; onClose: () => void }) 
 
 export function ConnectorStepConfig({ config, onChange }: { config: any; onChange: (c: any) => void }) {
   const { tid, isAdmin } = useTenant()
-  const { list } = useConnections()
+  const { list, reload, error } = useConnections()
   const c = config ?? {}
   const conn = list?.find((x) => x.id === c.connection_id)
   const candidates = (list ?? []).filter((x) => !c.connector || x.connector === c.connector)
@@ -559,6 +566,7 @@ export function ConnectorStepConfig({ config, onChange }: { config: any; onChang
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [list])
 
+  if (error && !list) return <ErrorBox error={error} onRetry={reload} />
   if (!list) return <Loading />
   const op = conn?.operations.find((o) => o.id === c.op)
   const hints = outputHints(conn, c.op)

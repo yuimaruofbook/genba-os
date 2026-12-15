@@ -12,7 +12,7 @@
 //! レコードのイベントは業務データと同じトランザクションでアウトボックスに積み、ワーカーが実行する。
 //! 自動化は「作成した人」の権限で動く。自動化による変更からは自動化を起動しない（無限ループ防止）。
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::{
     body::Bytes,
@@ -731,7 +731,10 @@ async fn run_step(st: &AppState, ctx: &TenantCtx, app: &AppRow, step: &Step, cx:
         }
         "http_request" => {
             // シークレット（n8n の Credentials）は HTTP ステップの中だけで {{secrets.名前}} として使える
-            let secrets = load_secrets(&ctx.db, &ctx.tid).await.unwrap_or_default();
+            let secrets = match load_secrets(&ctx.db, &ctx.tid).await {
+                Ok(s) => s,
+                Err(e) => return StepOut::Err(err(e)),
+            };
             let mut cx2 = cx.clone();
             cx2["secrets"] = Value::Object(secrets.clone());
             let url = value_text(&render(&cfg["url"], &cx2));
@@ -860,6 +863,7 @@ async fn sync_registry(st: &AppState, tid: &str, auto: Option<&Auto>, id: i64) -
 /// スケジュール実行のループ（20秒ごとに期限の来たものを実行）
 pub fn spawn_scheduler(st: AppState) {
     tokio::spawn(async move {
+        let mut maintenance_day = String::new();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
         loop {
             tick.tick().await;
@@ -892,6 +896,16 @@ pub fn spawn_scheduler(st: AppState) {
                     });
                 }
             }
+            // 日次メンテナンス（全テナントの自動バックアップ＋監査ログの保持期限削除）をローカル03時台に1回だけ実行
+            let local = Local::now();
+            let today = local.format("%Y-%m-%d").to_string();
+            if local.format("%H").to_string() == "03" && maintenance_day != today {
+                maintenance_day = today;
+                let st3 = st.clone();
+                tokio::spawn(async move {
+                    crate::admin::run_daily_maintenance(st3).await;
+                });
+            }
         }
     });
 }
@@ -901,6 +915,7 @@ pub async fn receive_hook(State(st): State<AppState>, Path(token): Path<String>,
     if token.len() != 64 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(AppError::NotFound);
     }
+    st.rate.check(&format!("hook:{}", sha256_hex(&token)), 120, Duration::from_secs(60))?;
     let hash = sha256_hex(&token);
     let found: Option<(String, i64)> = st
         .store
@@ -1275,7 +1290,7 @@ pub async fn load_secrets(db: &crate::db::Db, tid: &str) -> AppResult<Map<String
         let mut m = Map::new();
         for r in rows {
             let (k, v) = r?;
-            m.insert(k, Value::String(v));
+            m.insert(k, Value::String(crate::secrets::decrypt_str(&v)?));
         }
         Ok(m)
     })
@@ -1313,14 +1328,15 @@ pub async fn secrets_list(ctx: TenantCtx) -> AppResult<Json<Value>> {
         .db
         .read(move |c| {
             let mut s = c.prepare("SELECT name, value, updated_at, updated_by FROM secrets WHERE tenant_id = ?1 ORDER BY name")?;
-            let rows = s
-                .query_map([&tid], |r| {
-                    let v: String = r.get(1)?;
-                    let tail: String = v.chars().rev().take(if v.chars().count() > 8 { 3 } else { 0 }).collect::<Vec<_>>().into_iter().rev().collect();
-                    Ok(json!({"name": r.get::<_, String>(0)?, "preview": format!("****{tail}"), "updated_at": r.get::<_, String>(2)?, "updated_by": r.get::<_, String>(3)?}))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
+            let rows: Vec<(String, String, String, String)> =
+                s.query_map([&tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::new();
+            for (name, raw, updated_at, updated_by) in rows {
+                let v = crate::secrets::decrypt_str(&raw)?;
+                let tail: String = v.chars().rev().take(if v.chars().count() > 8 { 3 } else { 0 }).collect::<Vec<_>>().into_iter().rev().collect();
+                out.push(json!({"name": name, "preview": format!("****{tail}"), "updated_at": updated_at, "updated_by": updated_by}));
+            }
+            Ok(out)
         })
         .await?;
     Ok(Json(json!({"secrets": v})))
@@ -1340,12 +1356,13 @@ pub async fn secrets_put(ctx: TenantCtx, Path((_, name)): Path<(String, String)>
         return Err(bad("値が空か、長すぎます"));
     }
     let (tid, uid) = (ctx.tid.clone(), ctx.user.id.clone());
+    let enc_value = crate::secrets::encrypt_str(&r.value)?;
     ctx.db
         .call(move |c| {
             c.execute(
                 "INSERT INTO secrets (tenant_id, name, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(tenant_id, name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
-                params![tid, name, r.value, now(), uid],
+                params![tid, name, enc_value, now(), uid],
             )?;
             crate::db::audit(c, &tid, &uid, "secret.put", &name, json!({}))?;
             Ok(())

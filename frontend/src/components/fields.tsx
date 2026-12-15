@@ -21,6 +21,14 @@ export function FieldValue({ field, value }: { field: Field; value: any }) {
       return <div className="pre">{String(value)}</div>
     case 'datetime':
       return <span>{String(value).replace('T', ' ')}</span>
+    case 'link':
+      return /^https?:\/\//i.test(String(value))
+        ? <a href={String(value)} target="_blank" rel="noopener noreferrer" className="ext-link">{String(value)}</a>
+        : <span>{String(value)}</span>
+    case 'email':
+      return <a href={`mailto:${String(value)}`}>{String(value)}</a>
+    case 'phone':
+      return <a href={`tel:${String(value).replace(/[^0-9+]/g, '')}`}>{String(value)}</a>
     case 'checkbox':
       return (
         <span className="chips">
@@ -142,25 +150,35 @@ export function FieldInput({ field, value, onChange, appId, error, onLookup }: I
   const { tid } = useTenant()
   const id = `f_${field.code}`
   const cls = error ? 'invalid' : ''
+  // error message id convention shared with RecordForm's field-error div
+  const a11y = error ? { 'aria-invalid': true, 'aria-describedby': `err_${field.code}` } : {}
   switch (field.type) {
     case 'text':
-      return <input id={id} className={cls} value={value ?? ''} onChange={(e) => onChange(e.target.value)} maxLength={1000} />
+      return <input id={id} className={cls} value={value ?? ''} onChange={(e) => onChange(e.target.value)} maxLength={1000} {...a11y} />
+    case 'link':
+      return <input id={id} className={cls} type="url" inputMode="url" placeholder="https://" value={value ?? ''} onChange={(e) => onChange(e.target.value)} maxLength={1000} {...a11y} />
+    case 'email':
+      return <input id={id} className={cls} type="email" inputMode="email" autoComplete="email" value={value ?? ''} onChange={(e) => onChange(e.target.value)} maxLength={1000} {...a11y} />
+    case 'phone':
+      return <input id={id} className={cls} type="tel" inputMode="tel" autoComplete="tel" value={value ?? ''} onChange={(e) => onChange(e.target.value)} maxLength={40} {...a11y} />
+    case 'autonumber':
+      return <div className="calc-value" id={id}>{value ? String(value) : <span className="muted">保存時に自動で採番されます</span>}</div>
     case 'textarea':
-      return <textarea id={id} className={cls} value={value ?? ''} onChange={(e) => onChange(e.target.value)} rows={4} />
+      return <textarea id={id} className={cls} value={value ?? ''} onChange={(e) => onChange(e.target.value)} rows={4} {...a11y} />
     case 'number':
       return (
         <div className="with-unit">
-          <input id={id} className={cls} inputMode="decimal" value={value ?? ''} onChange={(e) => onChange(e.target.value)} />
+          <input id={id} className={cls} inputMode="decimal" value={value ?? ''} onChange={(e) => onChange(e.target.value)} {...a11y} />
           {field.unit && <span className="unit">{field.unit}</span>}
         </div>
       )
     case 'date':
-      return <input id={id} className={cls} type="date" value={value ?? ''} onChange={(e) => onChange(e.target.value)} />
+      return <input id={id} className={cls} type="date" value={value ?? ''} onChange={(e) => onChange(e.target.value)} {...a11y} />
     case 'datetime':
-      return <input id={id} className={cls} type="datetime-local" value={value ?? ''} onChange={(e) => onChange(e.target.value)} />
+      return <input id={id} className={cls} type="datetime-local" value={value ?? ''} onChange={(e) => onChange(e.target.value)} {...a11y} />
     case 'dropdown':
       return (
-        <select id={id} className={cls} value={value ?? ''} onChange={(e) => onChange(e.target.value)}>
+        <select id={id} className={cls} value={value ?? ''} onChange={(e) => onChange(e.target.value)} {...a11y}>
           <option value="">-----</option>
           {(field.options ?? []).map((o) => (
             <option key={o} value={o}>{o}</option>
@@ -282,7 +300,10 @@ function LookupInput({ field, value, onChange, onLookup, error }: { field: Field
     <div className="lookup">
       <div className="row">
         <input
+          id={`f_${field.code}`}
           className={error ? 'invalid' : ''}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? `err_${field.code}` : undefined}
           value={value}
           onChange={(e) => onChange(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), fetchIt())}

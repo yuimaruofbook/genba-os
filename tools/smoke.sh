@@ -4,6 +4,12 @@
 #   起動例:  GENBA_AUTH=password GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true ./backend/target/release/genba-os > server.log 2>&1 &
 #   実行例:  GENBA_URL=http://127.0.0.1:8080 SERVER_LOG=server.log bash tools/smoke.sh
 #
+# SSO（OIDC）の確認もする場合は、モック IdP を起動して OIDC_MOCK_URL を指定する（自動作成オフを前提）:
+#   node tools/oidc-mock.mjs 18082 &
+#   GENBA_OIDC_ISSUER=http://127.0.0.1:18082 GENBA_OIDC_CLIENT_ID=genba-os-smoke GENBA_OIDC_CLIENT_SECRET=smoke-secret \
+#     GENBA_AUTH=password GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true ./backend/target/release/genba-os > server.log 2>&1 &
+#   OIDC_MOCK_URL=http://127.0.0.1:18082 GENBA_URL=http://127.0.0.1:8080 SERVER_LOG=server.log bash tools/smoke.sh
+#
 # 毎回ランダムなメールアドレスで新しい組織を作るので、既存データには影響しない。
 B=${GENBA_URL:-http://127.0.0.1:8080}/api
 D=$(mktemp -d)
@@ -46,6 +52,33 @@ req $A "bogus" POST /t/$TA/apps '{"name":"x"}' >/dev/null
 check "csrf required" "$(st)" 403
 req $Bj $CB GET /t/$TA/apps >/dev/null
 check "other tenant hidden" "$(st)" 404
+
+# ---------- OIDC SSO（OIDC_MOCK_URL 設定時のみ。tools/oidc-mock.mjs を起動しておく） ----------
+if [ -n "$OIDC_MOCK_URL" ]; then
+  loc_of() { sed -n 's/^[Ll]ocation: //p' | head -1 | tr -d '\r'; }
+  # start -> mock /authorize -> callback の Location を返す（jar に Cookie を保存する）
+  sso_callback_loc() {
+    local email=$1 jar=$2 start_loc
+    start_loc=$(curl -s -i -b "$jar" -c "$jar" "$B/auth/oidc/start?login_hint=$(uri "$email")" | loc_of)
+    curl -s -i -b "$jar" -c "$jar" "$start_loc" | loc_of
+  }
+  r=$(curl -s "$B/config")
+  check "oidc config enabled" "$(echo "$r" | jq -r .oidc.enabled)" true
+  CBLOC=$(sso_callback_loc "$MA" "$D/sso.jar")
+  curl -s -i -b "$D/sso.jar" -c "$D/sso.jar" "$CBLOC" > "$D/sso_headers"
+  check "sso login redirects home" "$(grep -i '^location:' "$D/sso_headers" | head -1 | tr -d '\r' | sed 's/^[^:]*: //')" "/"
+  r=$(curl -s -b "$D/sso.jar" "$B/me")
+  check "sso login session for alice" "$(echo "$r" | jq -r .user.email)" "$MA"
+  # 自動作成オフでは未知のメールは拒否される
+  CBLOC=$(sso_callback_loc "unknown$RUN@example.test" "$D/sso2.jar")
+  curl -s -i -b "$D/sso2.jar" -c "$D/sso2.jar" "$CBLOC" > "$D/sso_headers"
+  case "$(cat "$D/sso_headers")" in *sso_error=not_found*) ok "sso unknown email refused (auto-create off)";; *) ng "sso unknown email refused (auto-create off)" "$(head -1 "$D/sso_headers")";; esac
+  curl -s -o /dev/null -w "%{http_code}" -b "$D/sso2.jar" "$B/me" > "$D/status"
+  check "sso unknown email gets no session" "$(st)" 401
+  # 不正な state は拒否される
+  curl -s -i "$B/auth/oidc/callback?code=bogus&state=bogus-state" > "$D/sso_headers"
+  case "$(cat "$D/sso_headers")" in *sso_error=state*) ok "sso wrong state refused";; *) ng "sso wrong state refused" "$(head -1 "$D/sso_headers")";; esac
+fi
 
 # ---------- アプリ・レコード ----------
 r=$(req $A $CA POST /t/$TA/apps '{"name":"顧客","fields":[{"code":"company","label":"会社名","type":"text","required":true,"unique":true},{"code":"phone","label":"電話","type":"text"},{"code":"rank","label":"ランク","type":"radio","options":["A","B"]}]}')
@@ -178,6 +211,8 @@ R5=$(echo "$r" | jq -r .record.id)
 check "attach file" "$(echo "$r" | jq -r '.record.values.receipt[0].name')" "a.txt"
 r=$(curl -s -b $A "$B/t/$TA/files/$FID"); check "download" "$r" "hello"
 r=$(curl -s -o /dev/null -w "%{http_code}" -b $C "$B/t/$TA/files/$FID"); check "download needs auth" "$r" 401
+printf 'MZbad-executable' > "$D/bad.bin"
+r=$(curl -s -o /dev/null -w "%{http_code}" -b $A -H "X-CSRF-Token: $CA" -F "file=@$D/bad.bin" "$B/t/$TA/apps/$EA/files"); check "MZ executable upload refused" "$r" 400
 
 # ---------- 招待・権限 ----------
 r=$(req $A $CA POST /t/$TA/invites '{"role":"member"}'); INV=$(echo "$r" | jq -r .token)
@@ -241,10 +276,114 @@ check "bulk delete" "$(echo "$r" | jq -r .deleted)" 6
 r=$(req $A $CA POST /t/$TA/tokens '{"name":"ci"}'); TOK=$(echo "$r" | jq -r .token)
 r=$(curl -s -H "Authorization: Bearer $TOK" "$B/t/$TA/apps"); check "api token works" "$(echo "$r" | jq -r '.apps|length')" 3
 r=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOK" "$B/t/$TB/apps"); check "token scoped to tenant" "$r" 403
+r=$(req $A $CA POST /t/$TA/tokens '{"name":"readonly","scope":"read"}'); RTOK=$(echo "$r" | jq -r .token)
+check "read token scope in response" "$(echo "$r" | jq -r .scope)" read
+r=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $RTOK" "$B/t/$TA/apps"); check "read token GET apps" "$r" 200
+r=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Authorization: Bearer $RTOK" -H "Content-Type: application/json" -d '{"values":{"company":"readonly-x"}}' "$B/t/$TA/apps/$CUST/records"); check "read token POST refused" "$r" 403
 
 # ---------- 通知設定・パスワード再設定 ----------
 req $A $CA PUT /t/$TA/notification-settings '{"email_assigned":false,"email_mention":true,"email_comment":true,"email_status":true}' >/dev/null
 check "save notification prefs" "$(req $A $CA GET /t/$TA/notification-settings | jq -r .email_assigned)" false
+# ---------- 項目単位の権限・表示条件・新しい型・自動採番 ----------
+FP='{"name":"人事","fields":[
+ {"code":"no","label":"社員番号","type":"autonumber","prefix":"EMP-","digits":4},
+ {"code":"name","label":"氏名","type":"text","required":true},
+ {"code":"salary","label":"給与","type":"number","access":[{"type":"user","id":"'"$UA"'","level":"edit"}]},
+ {"code":"note","label":"人事メモ","type":"text","access":[{"type":"everyone","level":"view"}]},
+ {"code":"kind","label":"区分","type":"radio","options":["正社員","パート"]},
+ {"code":"reason","label":"パート理由","type":"text","required":true,"show_if":{"field":"kind","op":"eq","value":"パート"}},
+ {"code":"mail","label":"メール","type":"email"},{"code":"tel","label":"電話","type":"phone"},{"code":"site","label":"URL","type":"link"}],
+ "settings":{"permissions":[{"type":"everyone","view":true,"add":true,"edit":true,"delete":true,"manage":false}],"record_access":"all"}}'
+r=$(req $A $CA POST /t/$TA/apps "$FP"); HR=$(echo "$r" | jq -r .id); check "create field-perm app" "$(st)" 200
+r=$(req $A $CA POST /t/$TA/apps/$HR/records '{"values":{"name":"佐藤","salary":500000,"note":"昇給候補","kind":"正社員","mail":"sato@example.test","tel":"03-1234-5678","site":"https://example.test"}}')
+HR1=$(echo "$r" | jq -r .record.id); check "autonumber assigned" "$(echo "$r" | jq -r .record.values.no)" "EMP-0001"
+r=$(req $A $CA POST /t/$TA/apps/$HR/records '{"values":{"name":"鈴木","salary":300000,"kind":"正社員"}}')
+check "autonumber increments" "$(echo "$r" | jq -r .record.values.no)" "EMP-0002"
+req $A $CA POST /t/$TA/apps/$HR/records '{"values":{"name":"田中","kind":"パート"}}' >/dev/null
+check "required when shown by condition" "$(st)" 422
+req $A $CA POST /t/$TA/apps/$HR/records '{"values":{"name":"x","mail":"bad","tel":"abc","site":"ftp://x"}}' >/dev/null
+check "email/phone/link validation" "$(echo "$(cat $D/out)" | jq -r '.fields|length')" 3
+r=$(req $Bj $CB GET /t/$TA/apps/$HR); check "bob: hidden field not in app definition" "$(echo "$r" | jq -r '[.fields[].code]|index("salary")')" null
+check "bob: readonly field reported" "$(echo "$r" | jq -r '.field_perms.readonly|join(",")')" "note"
+r=$(req $Bj $CB GET /t/$TA/apps/$HR/records/$HR1); check "bob: hidden value redacted (detail)" "$(echo "$r" | jq -r '.record.values|has("salary")')" false
+r=$(req $Bj $CB GET /t/$TA/apps/$HR/records); check "bob: hidden value redacted (list)" "$(echo "$r" | jq -r '[.records[].values|has("salary")]|any')" false
+req $Bj $CB GET "/t/$TA/apps/$HR/records?filters=$(uri '[{"field":"salary","op":"gt","value":400000}]')" >/dev/null
+check "bob: cannot filter by hidden field" "$(st)" 400
+req $Bj $CB GET "/t/$TA/apps/$HR/records?sort=salary" >/dev/null; check "bob: cannot sort by hidden field" "$(st)" 400
+req $Bj $CB GET "/t/$TA/apps/$HR/aggregate?group_by=name&sum=salary" >/dev/null; check "bob: cannot sum hidden field" "$(st)" 400
+r=$(req $Bj $CB GET "/t/$TA/apps/$HR/records?q=500000"); check "bob: search ignores hidden values" "$(echo "$r" | jq -r .total)" 0
+r=$(req $Bj $CB GET "/t/$TA/apps/$HR/records?q=$(uri 佐藤)"); check "bob: search finds visible values" "$(echo "$r" | jq -r .total)" 1
+r=$(req $A $CA GET "/t/$TA/apps/$HR/records?q=500000"); check "alice: search finds own field" "$(echo "$r" | jq -r .total)" 1
+r=$(curl -s -b $Bj "$B/t/$TA/apps/$HR/export.csv"); check "bob: CSV has no hidden column" "$(echo "$r" | grep -c 給与)" 0
+rev=$(req $Bj $CB GET /t/$TA/apps/$HR/records/$HR1 | jq -r .record.revision)
+r=$(req $Bj $CB PUT /t/$TA/apps/$HR/records/$HR1 "$(jq -nc --argjson v $rev '{values:{name:"佐藤一郎",salary:1,note:"改ざん",no:"X"},revision:$v}')")
+check "bob: edit allowed field" "$(echo "$r" | jq -r .record.values.name)" "佐藤一郎"
+r=$(req $A $CA GET /t/$TA/apps/$HR/records/$HR1)
+check "bob: hidden/readonly/autonumber writes ignored" "$(echo "$r" | jq -r '[.record.values.salary,.record.values.note,.record.values.no]|join(",")')" "500000,昇給候補,EMP-0001"
+r=$(req $A $CA GET "/t/$TA/apps/$HR/aggregate?group_by=kind&sum=salary&agg=avg"); check "aggregate avg" "$(echo "$r" | jq -r '.groups[0].sum|floor')" 400000
+r=$(req $A $CA GET "/t/$TA/apps/$HR/aggregate?group_by=kind&sum=salary&agg=max"); check "aggregate max" "$(echo "$r" | jq -r '.groups[0].sum|floor')" 500000
+r=$(req $A $CA GET "/t/$TA/apps/$HR/aggregate?group_by=kind&group_by2=name"); check "aggregate cross tab" "$(echo "$r" | jq -c '[.groups[]|[.key,.key2,.count]]|sort')" '[["正社員","佐藤一郎",1],["正社員","鈴木",1]]'
+r=$(req $A $CA GET "/t/$TA/apps/$HR/aggregate?group_by=kind&group_by2=\$created_at&unit2=year"); check "aggregate cross tab by year" "$(echo "$r" | jq -r '.groups[0].key2|length')" 4
+req $A $CA GET "/t/$TA/apps/$HR/aggregate?group_by=kind&sum=salary&agg=median" >/dev/null; check "aggregate bad func" "$(st)" 400
+req $Bj $CB GET "/t/$TA/apps/$HR/aggregate?group_by=kind&group_by2=salary" >/dev/null; check "bob: cannot cross tab hidden field" "$(st)" 400
+r=$(req $Bj $CB GET /t/$TA/apps/$HR/records/$HR1/history); check "bob: history hides hidden field" "$(echo "$r" | jq -r '[.history[].detail.changes // {} | has("salary")]|any')" false
+
+# ---------- 2段階認証・セッション・トークン有効期限・バックアップ・組織削除 ----------
+totp_code() {
+  node -e '
+const c=require("crypto"); const alpha="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+let val=0,bits=0; const out=[];
+for (const ch of process.argv[1].toUpperCase().replace(/[^A-Z2-7]/g,"")) { val=(val<<5)|alpha.indexOf(ch); bits+=5; if (bits>=8) { bits-=8; out.push((val>>bits)&255); } }
+const msg=Buffer.alloc(8); msg.writeBigUInt64BE(BigInt(Math.floor(Date.now()/1000/30) + Number(process.argv[2] || 0)));
+const h=c.createHmac("sha1",Buffer.from(out)).update(msg).digest();
+const o=h[h.length-1]&15;
+const code=((h[o]&127)<<24)|((h[o+1]&255)<<16)|((h[o+2]&255)<<8)|(h[o+3]&255);
+console.log(String(code%1000000).padStart(6,"0"));' "$1" "${2:-0}"
+}
+r=$(req $C "" GET /ready); check "ready" "$r" "ready"
+check "ready status" "$(st)" 200
+r=$(req $A $CA POST /t/$TA/admin/backup); BK=$(echo "$r" | jq -r .name)
+check "create backup returns name" "$([ -n "$BK" ] && [ "$BK" != "null" ] && echo yes)" yes
+r=$(req $A $CA GET /t/$TA/admin/backups)
+check "backup listed" "$(echo "$r" | jq --arg n "$BK" '[.backups[].name]|index($n) != null')" true
+r=$(curl -s -o "$D/backup.sqlite3" -w "%{http_code}" -b $A "$B/t/$TA/admin/backups/$BK")
+check "download backup" "$r" 200
+check "backup is sqlite" "$(head -c 15 "$D/backup.sqlite3")" "SQLite format 3"
+req $Bj $CB POST /t/$TA/admin/backup >/dev/null; check "member cannot backup" "$(st)" 403
+r=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $RTOK" "$B/t/$TA/admin/backups/$BK"); check "read token cannot download backup" "$r" 403
+r=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOK" "$B/t/$TA/admin/backups/$BK"); check "api token cannot download backup" "$r" 403
+r=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $RTOK" "$B/t/$TA/audit-logs.csv"); check "read token cannot download audit csv" "$r" 403
+req $A $CA GET /t/$TA/audit-logs.csv >/dev/null; check "audit-logs.csv" "$(st)" 200
+r=$(req $A $CA POST /t/$TA/tokens '{"name":"expiring","expires_in_days":30}')
+check "token expires_at returned" "$([ -n "$(echo "$r" | jq -r '.expires_at // empty')" ] && echo yes)" yes
+r=$(req $A $CA GET /me/sessions)
+check "sessions list" "$([ "$(echo "$r" | jq -r '.sessions|length')" -ge 1 ] && echo yes)" yes
+check "session token not exposed" "$(echo "$r" | jq -r '[.sessions[]|has("token_hash")]|any')" false
+check "session is_current" "$(echo "$r" | jq -r '[.sessions[].is_current]|index(true) != null')" true
+r=$(req $A $CA POST /me/totp/setup); TSEC=$(echo "$r" | jq -r .secret)
+check "totp setup secret" "$([ -n "$TSEC" ] && [ "$TSEC" != "null" ] && echo yes)" yes
+check "totp setup otpauth uri" "$(echo "$r" | jq -r '.otpauth_uri' | grep -c '^otpauth://totp/')" 1
+CODE=$(totp_code "$TSEC")
+r=$(req $A $CA POST /me/totp/enable "$(jq -nc --arg c "$CODE" '{code:$c}')")
+check "totp enable" "$(st)" 200
+check "recovery codes issued" "$(echo "$r" | jq -r '.recovery_codes|length')" 8
+TJ=$D/totp.jar
+req $TJ "" POST /auth/login "$(jq -nc --arg e "$MA" --arg p "$PW" '{email:$e,password:$p}')" >/dev/null
+check "login requires totp" "$(st)" 401
+check "login totp_required" "$(cat $D/out | jq -r .error)" totp_required
+req $TJ "" POST /auth/login "$(jq -nc --arg e "$MA" --arg p "$PW" --arg c "$CODE" '{email:$e,password:$p,totp:$c}')" >/dev/null
+check "enable code cannot be reused for login" "$(st)" 400
+CODE=$(totp_code "$TSEC" 1)
+r=$(req $TJ "" POST /auth/login "$(jq -nc --arg e "$MA" --arg p "$PW" --arg c "$CODE" '{email:$e,password:$p,totp:$c}')")
+check "login with totp" "$(st)" 200
+r=$(req $A $CA POST /tenants '{"name":"捨て組織"}'); DELT=$(echo "$r" | jq -r .id)
+check "create throwaway tenant" "$([ -n "$DELT" ] && [ "$DELT" != "null" ] && echo yes)" yes
+req $A $CA DELETE /t/$DELT "$(jq -nc --arg p "$PW" '{confirm_name:"wrong",password:$p}')" >/dev/null
+check "tenant delete wrong name refused" "$([ "$(st)" != "200" ] && echo yes)" yes
+req $A $CA DELETE /t/$DELT "$(jq -nc --arg p "$PW" '{confirm_name:"捨て組織",password:$p}')" >/dev/null
+check "tenant delete right name" "$(st)" 200
+req $A $CA GET /t/$DELT >/dev/null; check "tenant deleted" "$(st)" 404
+
 if [ -n "$SERVER_LOG" ]; then
   req $C "" POST /auth/forgot "$(jq -nc --arg e "$MB" '{email:$e}')" >/dev/null; check "forgot password" "$(st)" 200
   sleep 1

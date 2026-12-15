@@ -7,7 +7,7 @@ import type { Blueprint } from './Automations'
 
 const title = (app: AppDef) => app.fields.find((f) => f.code === app.settings.title_field) ?? app.fields.find((f) => f.type === 'text') ?? app.fields[0]
 const titleRef = (app: AppDef) => `{{record.${title(app)?.code ?? '$id'}}}`
-const valued = (app: AppDef) => app.fields.filter((f) => !['section', 'file', 'table'].includes(f.type))
+const valued = (app: AppDef) => app.fields.filter((f) => !['section', 'related', 'file', 'table'].includes(f.type))
 const texts = (app: AppDef) => app.fields.filter((f) => ['text', 'textarea', 'dropdown', 'radio'].includes(f.type))
 const longText = (app: AppDef) => app.fields.find((f) => f.type === 'textarea')
 const byLabel = (app: AppDef, re: RegExp, types?: string[]) => app.fields.find((f) => re.test(f.label + ' ' + f.code) && (!types || types.includes(f.type)))

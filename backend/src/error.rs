@@ -26,6 +26,7 @@ pub enum AppError {
     NotFound,
     Conflict(String),
     TooManyRequests,
+    PayloadTooLarge(String),
     Validation(Vec<FieldError>),
     Internal(String),
 }
@@ -55,6 +56,7 @@ impl IntoResponse for AppError {
                 StatusCode::TOO_MANY_REQUESTS,
                 json!({"error": "too_many_requests", "message": "試行回数が多すぎます。しばらく待ってから再試行してください"}),
             ),
+            AppError::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "payload_too_large", "message": m})),
             AppError::Validation(fields) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({"error": "validation", "message": "入力内容を確認してください", "fields": fields}),

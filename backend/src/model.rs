@@ -14,12 +14,13 @@ use crate::{
 
 pub const FIELD_TYPES: &[&str] = &[
     "text", "textarea", "number", "date", "datetime", "radio", "checkbox", "dropdown", "user", "file",
-    "lookup", "calc", "section", "table",
+    "lookup", "calc", "section", "table", "link", "email", "phone", "autonumber", "related",
 ];
 
 /// テーブル（明細）の中で使えるフィールドタイプ
-pub const TABLE_SUB_TYPES: &[&str] =
-    &["text", "textarea", "number", "date", "datetime", "radio", "checkbox", "dropdown", "user", "calc"];
+pub const TABLE_SUB_TYPES: &[&str] = &[
+    "text", "textarea", "number", "date", "datetime", "radio", "checkbox", "dropdown", "user", "calc", "link", "email", "phone",
+];
 pub const MAX_TABLE_ROWS: usize = 200;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -40,6 +41,9 @@ pub struct Field {
     pub expression: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookup: Option<LookupCfg>,
+    /// 関連レコード一覧（詳細画面に表示する参照アプリのレコード一覧）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related: Option<RelatedCfg>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,17 +55,45 @@ pub struct Field {
     /// テーブル（明細）の列定義
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<Field>,
+    /// 項目単位の権限。上から順に最初に当てはまった行を使う。空なら全員が編集できる。
+    /// どの行にも当てはまらない人には項目ごと見せない（アプリの管理権限を持つ人には常に全項目）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub access: Vec<FieldAccess>,
+    /// 表示条件。満たさないときは入力欄を隠し、必須チェックもしない（値は保存したまま）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_if: Option<Condition>,
+    /// 自動採番の接頭辞。{YYYY} {YY} {MM} {DD} は登録日に置き換え、接頭辞ごとに 1 から数える
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// 自動採番の桁数（ゼロ埋め、1〜12。既定 5）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digits: Option<u8>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct FieldAccess {
+    /// everyone | group | user
+    #[serde(rename = "type")]
+    pub subject_type: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    /// edit | view | none
+    pub level: String,
 }
 
 impl Field {
     pub fn has_value(&self) -> bool {
-        self.ftype != "section"
+        !matches!(self.ftype.as_str(), "section" | "related")
     }
     pub fn is_array(&self) -> bool {
         matches!(self.ftype.as_str(), "checkbox" | "user" | "file")
     }
     pub fn is_number(&self) -> bool {
         matches!(self.ftype.as_str(), "number" | "calc")
+    }
+    /// 利用者が値を入力しない（サーバーが決める）項目
+    pub fn is_computed(&self) -> bool {
+        matches!(self.ftype.as_str(), "calc" | "autonumber")
     }
 }
 
@@ -77,6 +109,25 @@ pub struct LookupCfg {
 pub struct LookupCopy {
     pub from: String,
     pub to: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RelatedCfg {
+    /// 参照先のアプリID
+    pub app_id: i64,
+    /// このアプリ側のフィールドコード（一致判定に使う値）
+    pub this_field: String,
+    /// 参照先アプリ側のフィールドコード（このアプリの this_field と一致する値）
+    pub match_field: String,
+    /// 一覧に表示するフィールドコード
+    #[serde(default)]
+    pub show_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -266,17 +317,30 @@ pub fn map_app(r: &rusqlite::Row) -> rusqlite::Result<AppRow> {
     })
 }
 
+/// Webhook secrets are stored encrypted in settings JSON; decrypt for in-memory use.
+fn decrypt_app(mut app: AppRow) -> AppResult<AppRow> {
+    for h in &mut app.settings.webhooks {
+        if !h.secret.is_empty() {
+            h.secret = crate::secrets::decrypt_str(&h.secret)?;
+        }
+    }
+    Ok(app)
+}
+
 pub fn load_app(conn: &Connection, tid: &str, aid: i64) -> AppResult<AppRow> {
-    conn.query_row(
+    let app = conn.query_row(
         &format!("SELECT {APP_COLS} FROM apps WHERE tenant_id = ?1 AND id = ?2"),
         rusqlite::params![tid, aid],
         map_app,
     )
     .optional()?
-    .ok_or(AppError::NotFound)
+    .ok_or(AppError::NotFound)?;
+    decrypt_app(app)
 }
 
 pub fn list_apps(conn: &Connection, tid: &str) -> AppResult<Vec<AppRow>> {
+    // 一覧表示では webhook シークレットを使わないので復号しない
+    // （1つのアプリの復号失敗で一覧全体を落とさない。load_app だけが復号する）
     let mut st = conn.prepare(&format!("SELECT {APP_COLS} FROM apps WHERE tenant_id = ?1 ORDER BY id"))?;
     let rows = st.query_map([tid], map_app)?.collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
@@ -336,7 +400,8 @@ pub fn validate_fields(fields: &[Field]) -> Result<(), String> {
         if !FIELD_TYPES.contains(&f.ftype.as_str()) {
             return Err(format!("未対応のフィールドタイプです: {}", f.ftype));
         }
-        if f.unique && !matches!(f.ftype.as_str(), "text" | "number" | "date" | "lookup") {
+        check_field_extras(f)?;
+        if f.unique && !matches!(f.ftype.as_str(), "text" | "number" | "date" | "lookup" | "link" | "email" | "phone") {
             return Err(format!("「{}」には重複禁止を設定できません", f.label));
         }
         if f.ftype == "calc" {
@@ -377,8 +442,26 @@ pub fn validate_fields(fields: &[Field]) -> Result<(), String> {
                 }
             }
         }
+        if f.ftype == "related" {
+            let r = f.related.as_ref().ok_or_else(|| format!("「{}」の関連レコード設定がありません", f.label))?;
+            if r.app_id <= 0 {
+                return Err(format!("「{}」の関連レコード: 参照先アプリを選択してください", f.label));
+            }
+            if !is_valid_code(&r.this_field) || !is_valid_code(&r.match_field) {
+                return Err(format!("「{}」の関連レコード: フィールドの指定が不正です", f.label));
+            }
+        }
         if f.is_number() {
             numeric.insert(f.code.clone());
+        }
+    }
+    // 表示条件が参照する項目が存在するか
+    for f in fields {
+        if let Some(c) = f.show_if.as_ref().filter(|c| !c.field.is_empty()) {
+            let ok = c.field == "$status" || fields.iter().any(|x| x.code == c.field && x.has_value() && x.code != f.code);
+            if !ok {
+                return Err(format!("「{}」の表示条件の項目が見つかりません", f.label));
+            }
         }
     }
     // ルックアップのコピー先が存在するか
@@ -390,6 +473,31 @@ pub fn validate_fields(fields: &[Field]) -> Result<(), String> {
                     _ => return Err(format!("「{}」のルックアップ: コピー先「{}」が不正です", f.label, c.to)),
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn check_field_extras(f: &Field) -> Result<(), String> {
+    if f.access.len() > 50 {
+        return Err(format!("「{}」の項目権限は50行までです", f.label));
+    }
+    for a in &f.access {
+        let subject_ok = match a.subject_type.as_str() {
+            "everyone" => true,
+            "user" | "group" => a.id.as_deref().map(|i| !i.is_empty()).unwrap_or(false),
+            _ => false,
+        };
+        if !subject_ok || !matches!(a.level.as_str(), "edit" | "view" | "none") {
+            return Err(format!("「{}」の項目権限の設定が不正です", f.label));
+        }
+    }
+    if f.ftype == "autonumber" {
+        if f.prefix.as_deref().map(|p| p.chars().count() > 40).unwrap_or(false) {
+            return Err(format!("「{}」の接頭辞は40文字以内にしてください", f.label));
+        }
+        if f.digits.map(|d| !(1..=12).contains(&d)).unwrap_or(false) {
+            return Err(format!("「{}」の桁数は1〜12にしてください", f.label));
         }
     }
     Ok(())

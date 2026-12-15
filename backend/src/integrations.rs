@@ -516,22 +516,38 @@ impl Conn {
     }
 }
 
-pub async fn load_conn(db: &Db, tid: &str, id: i64) -> Result<Conn, String> {
+fn decrypt_conn(mut conn: Conn) -> AppResult<Conn> {
+    conn.secrets = crate::secrets::decrypt_secrets_map(&conn.secrets)?;
+    Ok(conn)
+}
+
+fn conn_err_string(e: AppError, id: i64) -> String {
+    match e {
+        AppError::NotFound => format!("連携先（ID {id}）が見つかりません。外部連携の画面で登録されているか確認してください"),
+        AppError::Internal(m) => m,
+        _ => "連携先を読み込めませんでした".to_string(),
+    }
+}
+
+pub async fn load_conn(db: &Db, tid: &str, id: i64) -> AppResult<Conn> {
     let tid = tid.to_string();
-    db.read(move |c| Ok(c.query_row(&format!("SELECT {COLS} FROM connections WHERE tenant_id = ?1 AND id = ?2"), params![tid, id], map_conn).optional()?))
-        .await
-        .map_err(|_| "連携先を読み込めませんでした".to_string())?
-        .ok_or_else(|| format!("連携先（ID {id}）が見つかりません。外部連携の画面で登録されているか確認してください"))
+    let conn: Option<Conn> = db
+        .read(move |c| Ok(c.query_row(&format!("SELECT {COLS} FROM connections WHERE tenant_id = ?1 AND id = ?2"), params![tid, id], map_conn).optional()?))
+        .await?;
+    let conn = conn.ok_or(AppError::NotFound)?;
+    decrypt_conn(conn)
 }
 
 async fn load_all(db: &Db, tid: &str) -> AppResult<Vec<Conn>> {
     let tid = tid.to_string();
-    db.read(move |c| {
-        let mut s = c.prepare(&format!("SELECT {COLS} FROM connections WHERE tenant_id = ?1 ORDER BY name, id"))?;
-        let rows = s.query_map([&tid], map_conn)?.collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    })
-    .await
+    let rows: Vec<Conn> = db
+        .read(move |c| {
+            let mut s = c.prepare(&format!("SELECT {COLS} FROM connections WHERE tenant_id = ?1 ORDER BY name, id"))?;
+            let rows = s.query_map([&tid], map_conn)?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await?;
+    rows.into_iter().map(decrypt_conn).collect()
 }
 
 async fn record_test(db: &Db, tid: &str, id: i64, res: &Result<Value, String>, tools: Option<&Value>) {
@@ -552,7 +568,7 @@ async fn record_test(db: &Db, tid: &str, id: i64, res: &Result<Value, String>, t
 /// 連携先の操作を実行する。`op` は API コネクタなら操作 ID、MCP ならツール名。
 /// 返り値・エラーに認証情報が含まれていれば伏せ字にする。
 pub async fn invoke(st: &AppState, db: &Db, tid: &str, conn_id: i64, op: &str, args: &Value) -> Result<Value, String> {
-    let conn = load_conn(db, tid, conn_id).await?;
+    let conn = load_conn(db, tid, conn_id).await.map_err(|e| conn_err_string(e, conn_id))?;
     invoke_conn(st, tid, &conn, op, args).await
 }
 
@@ -763,6 +779,16 @@ fn allow_private(st: &AppState) -> bool {
     st.config.webhook_allow_private || st.config.auth_mode == "none"
 }
 
+/// テナントが起動コマンドを自由に指定できる汎用 stdio MCP か（カタログ定義のコマンドは対象外）
+fn is_custom_stdio(e: &Value) -> bool {
+    !e["args_field"].is_null() || e["command"].as_str().map(|c| c.contains("{{config.")).unwrap_or(false)
+}
+
+fn custom_stdio_allowed(st: &AppState) -> bool {
+    // ログインなしモードでは従来どおり許可。パスワード認証時は管理者が両方の明示許可を設定した場合のみ
+    st.config.auth_mode != "password" || (st.config.mcp_allow_stdio && st.config.mcp_allow_custom_command)
+}
+
 /// SSRF 対策済みの HTTP クライアント（名前解決した IP を検査して固定し、リダイレクトは追わない）
 async fn safe_client(st: &AppState, url: &reqwest::Url, timeout: Duration) -> Result<reqwest::Client, String> {
     let private = allow_private(st);
@@ -936,6 +962,9 @@ fn transport(st: &AppState, e: &Value, conn: &Conn) -> Result<Transport, String>
         Some("stdio") => {
             if !st.config.mcp_allow_stdio {
                 return Err("このサーバーではコマンド起動型（stdio）の MCP は無効です。管理者が GENBA_MCP_ALLOW_STDIO=true を設定すると使えます".into());
+            }
+            if is_custom_stdio(e) && !custom_stdio_allowed(st) {
+                return Err("自由なコマンドを指定する stdio MCP は使えません。管理者が GENBA_MCP_ALLOW_STDIO=true と GENBA_MCP_ALLOW_CUSTOM_COMMAND=true を設定した場合のみ利用できます（カタログ定義の MCP サーバーは利用できます）".into());
             }
             let command = value_text(&render(&e["command"], &cx)).trim().to_string();
             if command.is_empty() {
@@ -1344,7 +1373,7 @@ pub async fn list(ctx: TenantCtx) -> AppResult<Json<Value>> {
 }
 
 pub async fn get_one(ctx: TenantCtx, Path((_, id)): Path<(String, i64)>) -> AppResult<Json<Value>> {
-    let c = load_conn(&ctx.db, &ctx.tid, id).await.map_err(|_| AppError::NotFound)?;
+    let c = load_conn(&ctx.db, &ctx.tid, id).await?;
     Ok(Json(c.to_json()))
 }
 
@@ -1371,6 +1400,9 @@ fn validate_input(st: &AppState, r: &ConnInput, secrets: &Map<String, Value>) ->
     let e = entry(&r.connector).ok_or("連携先の種類が不正です")?;
     if e["transport"] == "stdio" && !st.config.mcp_allow_stdio {
         return Err("このサーバーではコマンド起動型（stdio）の MCP は無効です（GENBA_MCP_ALLOW_STDIO=true で有効化）".into());
+    }
+    if e["transport"] == "stdio" && is_custom_stdio(e) && !custom_stdio_allowed(st) {
+        return Err("自由なコマンドを指定する stdio MCP は登録できません。管理者が GENBA_MCP_ALLOW_STDIO=true と GENBA_MCP_ALLOW_CUSTOM_COMMAND=true を設定した場合のみ利用できます（カタログ定義の MCP サーバーは利用できます）".into());
     }
     let mut config = Map::new();
     for fd in e["fields"].as_array().into_iter().flatten() {
@@ -1417,7 +1449,7 @@ fn validate_input(st: &AppState, r: &ConnInput, secrets: &Map<String, Value>) ->
 async fn save(st: &AppState, ctx: &TenantCtx, id: Option<i64>, r: ConnInput) -> AppResult<Value> {
     ctx.require_admin()?;
     let mut secrets = match id {
-        Some(id) => load_conn(&ctx.db, &ctx.tid, id).await.map_err(|_| AppError::NotFound)?.secrets,
+        Some(id) => load_conn(&ctx.db, &ctx.tid, id).await?.secrets,
         None => Map::new(),
     };
     for (k, v) in &r.secrets {
@@ -1436,7 +1468,7 @@ async fn save(st: &AppState, ctx: &TenantCtx, id: Option<i64>, r: ConnInput) -> 
     }
     let config = validate_input(st, &r, &secrets).map_err(|m| bad(&m))?;
     let (tid, uid, name, connector, allow) = (ctx.tid.clone(), ctx.user.id.clone(), r.name.trim().to_string(), r.connector.clone(), r.allow_agents);
-    let (cfg_s, sec_s) = (Value::Object(config).to_string(), Value::Object(secrets).to_string());
+    let (cfg_s, sec_s) = (Value::Object(config).to_string(), Value::Object(crate::secrets::encrypt_secrets_map(&secrets)?).to_string());
     let is_new = id.is_none();
     let new_id = ctx
         .db
@@ -1466,7 +1498,7 @@ async fn save(st: &AppState, ctx: &TenantCtx, id: Option<i64>, r: ConnInput) -> 
         })
         .await?;
     st.mcp_pool.remove_conn(&ctx.tid, new_id);
-    let conn = load_conn(&ctx.db, &ctx.tid, new_id).await.map_err(AppError::Internal)?;
+    let conn = load_conn(&ctx.db, &ctx.tid, new_id).await?;
     Ok(conn.to_json())
 }
 
@@ -1498,11 +1530,11 @@ pub async fn delete(State(st): State<AppState>, ctx: TenantCtx, Path((_, id)): P
 
 pub async fn test(State(st): State<AppState>, ctx: TenantCtx, Path((_, id)): Path<(String, i64)>) -> AppResult<Json<Value>> {
     ctx.require_admin()?;
-    let conn = load_conn(&ctx.db, &ctx.tid, id).await.map_err(|_| AppError::NotFound)?;
+    let conn = load_conn(&ctx.db, &ctx.tid, id).await?;
     let t0 = Instant::now();
     let (res, tools) = test_conn(&st, &ctx.tid, &conn).await;
     record_test(&ctx.db, &ctx.tid, id, &res, tools.as_ref()).await;
-    let conn = load_conn(&ctx.db, &ctx.tid, id).await.map_err(AppError::Internal)?;
+    let conn = load_conn(&ctx.db, &ctx.tid, id).await?;
     Ok(Json(json!({"ok": res.is_ok(), "result": res.as_ref().ok(), "error": res.as_ref().err(), "ms": t0.elapsed().as_millis() as u64, "connection": conn.to_json()})))
 }
 
@@ -1516,7 +1548,7 @@ pub struct CallReq {
 /// 管理者による試し実行（画面の「試しに実行」）
 pub async fn call(State(st): State<AppState>, ctx: TenantCtx, Path((_, id)): Path<(String, i64)>, Json(r): Json<CallReq>) -> AppResult<Json<Value>> {
     ctx.require_admin()?;
-    let conn = load_conn(&ctx.db, &ctx.tid, id).await.map_err(|_| AppError::NotFound)?;
+    let conn = load_conn(&ctx.db, &ctx.tid, id).await?;
     let t0 = Instant::now();
     let res = invoke_conn(&st, &ctx.tid, &conn, &r.op, &r.args).await;
     log_call(&ctx, &conn, &r.op, "画面", &res).await;
@@ -1558,7 +1590,7 @@ pub async fn agent_list(ctx: &TenantCtx) -> Result<Value, String> {
 pub async fn agent_call(st: &AppState, ctx: &TenantCtx, args: &Value) -> Result<Value, String> {
     let id = args["connection_id"].as_i64().or_else(|| args["connection_id"].as_str().and_then(|s| s.parse().ok())).ok_or("connection_id が必要です")?;
     let op = args["operation"].as_str().unwrap_or("");
-    let conn = load_conn(&ctx.db, &ctx.tid, id).await?;
+    let conn = load_conn(&ctx.db, &ctx.tid, id).await.map_err(|e| conn_err_string(e, id))?;
     if !conn.allow_agents {
         return Err("この連携先は AI からの利用が許可されていません（管理者が外部連携の画面で許可できます）".into());
     }

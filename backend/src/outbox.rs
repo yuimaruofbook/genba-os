@@ -83,7 +83,8 @@ pub fn webhook_event(c: &Connection, tid: &str, app: &AppRow, event: &str, recor
             "record": record,
             "timestamp": now(),
         });
-        let payload = json!({"app_id": app.id, "webhook_id": h.id, "url": h.url, "secret": h.secret, "event": event, "body": body});
+        let secret = if h.secret.is_empty() { String::new() } else { crate::secrets::encrypt_str(&h.secret)? };
+        let payload = json!({"app_id": app.id, "webhook_id": h.id, "url": h.url, "secret": secret, "event": event, "body": body});
         enqueue(c, tid, "webhook", &payload)?;
     }
     Ok(())
@@ -321,7 +322,8 @@ pub async fn deliver_webhook(st: &AppState, p: &Value) -> Result<u16, String> {
         .map_err(|e| e.to_string())?;
     let body = p["body"].to_string();
     let ts = chrono::Utc::now().timestamp().to_string();
-    let sig = hmac_sha256(p["secret"].as_str().unwrap_or("").as_bytes(), format!("{ts}.{body}").as_bytes());
+    let secret = crate::secrets::decrypt_str(p["secret"].as_str().unwrap_or("")).map_err(|e| format!("{e:?}"))?;
+    let sig = hmac_sha256(secret.as_bytes(), format!("{ts}.{body}").as_bytes());
     let res = client
         .post(url)
         .header("content-type", "application/json")
