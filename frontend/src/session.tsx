@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { ApiError, get, setCsrf, setUnauthorizedHandler } from './api'
+import { ApiError, errorMessage, get, setCsrf, setUnauthorizedHandler } from './api'
 import type { AppSummary, Group, Me, Member } from './types'
 
 interface SessionCtx {
@@ -9,6 +9,9 @@ interface SessionCtx {
   offline: boolean
   /** ログインなしモードか（ログイン画面・ログアウト・パスワード変更を出さない） */
   noLogin: boolean
+  /** 初回設定（管理者アカウントの作成）がまだか */
+  setup: { hasData: boolean } | null
+  finishSetup: () => void
   setMe: (m: Me | null) => void
   refresh: () => Promise<void>
 }
@@ -19,6 +22,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [me, setMeState] = useState<Me | null>(null)
   const [loading, setLoading] = useState(true)
   const [offline, setOffline] = useState(false)
+  const [setup, setSetup] = useState<{ hasData: boolean } | null>(null)
+  const finishSetup = useCallback(() => setSetup(null), [])
   const setMe = useCallback((m: Me | null) => {
     if (m?.csrf) setCsrf(m.csrf)
     setMeState(m)
@@ -29,8 +34,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setMe(await get<Me>('/me'))
       setOffline(false)
     } catch (e) {
+      let unauthorized = e instanceof ApiError && e.status === 401
+      if (unauthorized) {
+        try {
+          const c = await get('/config')
+          setSetup(c.setup_required ? { hasData: !!c.setup_has_data } : null)
+        } catch {
+          unauthorized = false
+        }
+      }
       setMe(null)
-      setOffline(!(e instanceof ApiError && e.status === 401))
+      setOffline(!unauthorized)
     } finally {
       setLoading(false)
     }
@@ -43,7 +57,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     refresh()
   }, [refresh])
   const noLogin = me?.auth_mode === 'none'
-  return <Ctx.Provider value={{ me, loading, offline, noLogin, setMe, refresh }}>{children}</Ctx.Provider>
+  return <Ctx.Provider value={{ me, loading, offline, noLogin, setup, finishSetup, setMe, refresh }}>{children}</Ctx.Provider>
 }
 
 export const useSession = () => useContext(Ctx)
@@ -61,7 +75,11 @@ interface TenantCtx {
   refreshUnread: () => void
   /** サイドバー等で使うアプリ一覧 */
   apps: AppSummary[] | null
+  /** アプリ一覧の読み込み失敗（空一覧と区別してエラー＋再試行を表示する） */
+  appsError: string | null
   reloadApps: () => Promise<void>
+  /** メンバー・グループの読み込み失敗（Shell でエラー＋再試行を表示する） */
+  tenantError: string | null
   /** AI 連携が使えるか（管理 → AI 設定） */
   aiEnabled: boolean
   reloadTenant: () => Promise<void>
@@ -77,11 +95,14 @@ export function TenantProvider({ tid, children }: { tid: string; children: React
   const role = me?.tenants.find((t) => t.id === tid)?.role ?? 'member'
 
   const [apps, setApps] = useState<AppSummary[] | null>(null)
+  const [appsError, setAppsError] = useState<string | null>(null)
   const reloadApps = useCallback(async () => {
+    setAppsError(null)
     try {
       setApps((await get(`/t/${tid}/apps`)).apps)
-    } catch {
-      setApps([])
+    } catch (e) {
+      // 空一覧と混同させない: 失敗を appsError に残し、呼び出し側で再試行を表示する
+      setAppsError(errorMessage(e))
     }
   }, [tid])
   useEffect(() => {
@@ -100,10 +121,18 @@ export function TenantProvider({ tid, children }: { tid: string; children: React
     reloadTenant()
   }, [reloadTenant])
 
+  const [tenantError, setTenantError] = useState<string | null>(null)
   const reload = useCallback(async () => {
-    const [m, g] = await Promise.all([get(`/t/${tid}/members`), get(`/t/${tid}/groups`)])
-    setMembers(m.members)
-    setGroups(g.groups)
+    setTenantError(null)
+    try {
+      const [m, g] = await Promise.all([get(`/t/${tid}/members`), get(`/t/${tid}/groups`)])
+      setMembers(m.members)
+      setGroups(g.groups)
+    } catch (e) {
+      // 呼び出し側の catch に加え、Shell のバナーでも再試行できるよう残す
+      setTenantError(errorMessage(e))
+      throw e
+    }
   }, [tid])
 
   const refreshUnread = useCallback(() => {
@@ -113,6 +142,7 @@ export function TenantProvider({ tid, children }: { tid: string; children: React
   }, [tid])
 
   useEffect(() => {
+    // 失敗時は tenantError（Shell のバナー＋再試行）で表示されるため、ここでは握りつぶしてよい
     reload().catch(() => {})
     refreshUnread()
     const t = setInterval(refreshUnread, 60_000)
@@ -134,10 +164,12 @@ export function TenantProvider({ tid, children }: { tid: string; children: React
       refreshUnread,
       apps,
       reloadApps,
+      appsError,
+      tenantError,
       aiEnabled,
       reloadTenant,
     }
-  }, [tid, role, members, groups, reload, unread, refreshUnread, apps, reloadApps, aiEnabled, reloadTenant])
+  }, [tid, role, members, groups, reload, unread, refreshUnread, apps, reloadApps, appsError, tenantError, aiEnabled, reloadTenant])
 
   return <TCtx.Provider value={value}>{children}</TCtx.Provider>
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { del, errorMessage, get, post, put } from '../api'
 import { parseExpr } from '../calc'
 import { fieldKind } from '../components/FilterEditor'
@@ -14,7 +14,7 @@ import type { ActionDef, AppDef, AppSettings, AppSummary, Automation, Field, Fie
 type Draft = Pick<AppDef, 'name' | 'description' | 'icon' | 'published' | 'fields' | 'settings'>
 type Tab = 'form' | 'general' | 'access' | 'workflow' | 'automation' | 'webhook'
 
-const PALETTE: FieldType[] = ['text', 'textarea', 'number', 'calc', 'date', 'datetime', 'radio', 'checkbox', 'dropdown', 'user', 'file', 'lookup', 'table', 'section']
+const PALETTE: FieldType[] = ['text', 'textarea', 'number', 'calc', 'date', 'datetime', 'radio', 'checkbox', 'dropdown', 'user', 'file', 'link', 'email', 'phone', 'autonumber', 'lookup', 'related', 'table', 'section']
 const ICONS = ['📄', '📝', '🏢', '💴', '📊', '📮', '📦', '🛠️', '🚚', '📅', '👥', '✅', '🏗️', '🧾', '🔧', '📈']
 
 function newCode(type: string, fields: Field[]) {
@@ -28,6 +28,7 @@ function newField(type: FieldType, fields: Field[]): Field {
   if (type === 'radio' || type === 'dropdown' || type === 'checkbox') f.options = ['選択肢1', '選択肢2', '選択肢3']
   if (type === 'calc') f.expression = ''
   if (type === 'lookup') f.lookup = { app_id: 0, key_field: '', copies: [] }
+  if (type === 'related') f.related = { app_id: 0, this_field: '', match_field: '', show_fields: [], limit: 10 }
   if (type === 'table') {
     const n = f.code.split('_').pop()
     f.fields = [
@@ -323,14 +324,14 @@ function FieldProps({
         <span className="help">半角英数字と _。API・計算式・CSVで使います</span>
         {codeChanged && <span className="warn-text">コードを変更すると、既存レコードのこの項目の値は引き継がれません</span>}
       </label>
-      {f.type !== 'section' && (
+      {f.type !== 'section' && f.type !== 'related' && (
         <>
-          {f.type !== 'calc' && (
+          {f.type !== 'calc' && f.type !== 'autonumber' && (
             <label className="check">
               <input type="checkbox" checked={!!f.required} onChange={(e) => set({ required: e.target.checked })} /> 必須項目にする
             </label>
           )}
-          {['text', 'number', 'date', 'lookup'].includes(f.type) && (
+          {['text', 'number', 'date', 'lookup', 'link', 'email', 'phone'].includes(f.type) && (
             <label className="check">
               <input type="checkbox" checked={!!f.unique} onChange={(e) => set({ unique: e.target.checked })} /> 値の重複を禁止する
             </label>
@@ -398,13 +399,114 @@ function FieldProps({
           </span>
         </label>
       )}
+      {f.type === 'autonumber' && (
+        <div className="row">
+          <label className="grow">
+            接頭辞
+            <input value={f.prefix ?? ''} onChange={(e) => set({ prefix: e.target.value || undefined })} placeholder="INV-{YYYY}-" maxLength={40} />
+          </label>
+          <label className="grow">
+            桁数
+            <input type="number" min={1} max={12} value={f.digits ?? 5} onChange={(e) => set({ digits: e.target.value === '' ? undefined : Number(e.target.value) })} />
+          </label>
+          <span className="help">
+            登録時に「接頭辞＋連番」を付けます（例: {(f.prefix ?? '').replace('{YYYY}', String(new Date().getFullYear())).replace('{YY}', String(new Date().getFullYear()).slice(2)).replace('{MM}', String(new Date().getMonth() + 1).padStart(2, '0')).replace('{DD}', String(new Date().getDate()).padStart(2, '0'))}{'1'.padStart(f.digits ?? 5, '0')}）。
+            {'{YYYY} {YY} {MM} {DD}'} は登録日に置き換わり、接頭辞が変わると 1 から数え直します（年ごと・月ごとの連番）。
+          </span>
+        </div>
+      )}
       {f.type === 'lookup' && <LookupProps field={f} fields={fields} selfId={selfId} onChange={onChange} />}
+      {f.type === 'related' && <RelatedProps field={f} fields={fields} selfId={selfId} onChange={onChange} />}
       {f.type === 'table' && <TableColumns field={f} allFields={fields} onChange={onChange} />}
+      {f.type !== 'section' && f.type !== 'related' && <ShowIfProps field={f} fields={fields} onChange={onChange} />}
+      {f.type !== 'section' && f.type !== 'related' && <FieldAccessProps field={f} onChange={onChange} />}
       <div className="row">
         <button className="btn small ghost" onClick={onDuplicate}>複製</button>
         <button className="btn small danger" onClick={onRemove}>削除</button>
       </div>
     </div>
+  )
+}
+
+const SHOW_IF_OPS: [string, string][] = [
+  ['eq', 'が次と等しい'], ['ne', 'が次と等しくない'], ['contains', 'が次を含む'], ['gt', 'が次より大きい'], ['lt', 'が次より小さい'],
+  ['not_empty', 'が入力されている'], ['empty', 'が空'],
+]
+
+/** 表示条件: 他の項目の値に応じて、この項目の入力欄を出し分ける */
+function ShowIfProps({ field: f, fields, onChange }: { field: Field; fields: Field[]; onChange: (f: Field) => void }) {
+  const cond = f.show_if
+  const candidates = fields.filter((x) => x.code !== f.code && !['section', 'related', 'table', 'file', 'calc', 'autonumber'].includes(x.type))
+  const src = candidates.find((x) => x.code === cond?.field)
+  const set = (p: Partial<NonNullable<Field['show_if']>>) => onChange({ ...f, show_if: { field: cond?.field ?? '', op: cond?.op ?? 'eq', value: cond?.value ?? '', ...p } })
+  const needsValue = cond && !['empty', 'not_empty'].includes(cond.op)
+  return (
+    <details className="props-group" open={!!cond}>
+      <summary>表示条件 {cond ? <span className="badge">設定あり</span> : null}</summary>
+      {!cond ? (
+        <button type="button" className="btn small ghost" onClick={() => set({ field: candidates[0]?.code ?? '' })} disabled={!candidates.length}>
+          条件を設定する
+        </button>
+      ) : (
+        <div className="stack tight">
+          <div className="row tight wrap">
+            <select value={cond.field} onChange={(e) => set({ field: e.target.value, value: '' })} aria-label="条件の項目">
+              {candidates.map((x) => (
+                <option key={x.code} value={x.code}>{x.label}</option>
+              ))}
+            </select>
+            <select value={cond.op} onChange={(e) => set({ op: e.target.value })} aria-label="条件の演算子">
+              {SHOW_IF_OPS.map(([k, l]) => (
+                <option key={k} value={k}>{l}</option>
+              ))}
+            </select>
+            {needsValue && (src?.options?.length ? (
+              <select value={String(cond.value ?? '')} onChange={(e) => set({ value: e.target.value })} aria-label="条件の値">
+                <option value="">選択…</option>
+                {src.options.map((o) => <option key={o}>{o}</option>)}
+              </select>
+            ) : (
+              <input value={String(cond.value ?? '')} onChange={(e) => set({ value: e.target.value })} aria-label="条件の値" />
+            ))}
+          </div>
+          <span className="help">条件を満たすときだけ、この項目を入力画面と詳細画面に表示します。隠れている間は必須チェックをしません。</span>
+          <button type="button" className="link-btn" onClick={() => onChange({ ...f, show_if: undefined })}>条件を外す</button>
+        </div>
+      )}
+    </details>
+  )
+}
+
+/** 項目の権限: 上から順に最初に当てはまった行を使い、どれにも当てはまらない人には項目ごと見せない */
+function FieldAccessProps({ field: f, onChange }: { field: Field; onChange: (f: Field) => void }) {
+  const rows = f.access ?? []
+  const setRows = (a: NonNullable<Field['access']>) => onChange({ ...f, access: a.length ? a : undefined })
+  return (
+    <details className="props-group" open={rows.length > 0}>
+      <summary>項目の権限 {rows.length ? <span className="badge">{rows.length}件</span> : null}</summary>
+      {rows.length === 0 && <span className="help">未設定のときは、レコードを編集できる人全員がこの項目も編集できます。</span>}
+      {rows.map((a, i) => (
+        <div key={i} className="row tight wrap field-access-row">
+          <SubjectSelect entry={a} onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, type: e.type as 'everyone' | 'group' | 'user', id: e.id } : x)))} />
+          <select value={a.level} onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, level: e.target.value as 'edit' | 'view' | 'none' } : x)))} aria-label="権限">
+            <option value="edit">編集できる</option>
+            <option value="view">閲覧のみ</option>
+            <option value="none">見せない</option>
+          </select>
+          <button type="button" className="icon-btn" title="上へ" disabled={i === 0} onClick={() => setRows(rows.map((x, j) => (j === i - 1 ? rows[i] : j === i ? rows[i - 1] : x)))}>↑</button>
+          <button type="button" className="icon-btn" title="削除" onClick={() => setRows(rows.filter((_, j) => j !== i))}>×</button>
+        </div>
+      ))}
+      <button type="button" className="btn small ghost" onClick={() => setRows([...rows, { type: rows.length ? 'everyone' : 'group', id: null, level: rows.length ? 'view' : 'edit' }])}>
+        ＋ 行を追加
+      </button>
+      {rows.length > 0 && (
+        <span className="help">
+          上から順に最初に当てはまった行が使われます。どの行にも当てはまらない人には、この項目は一覧・詳細・CSV・検索・集計・API のすべてで表示されません。
+          アプリの管理権限を持つ人は常に全項目を編集できます。
+        </span>
+      )}
+    </details>
   )
 }
 
@@ -423,8 +525,8 @@ function LookupProps({ field: f, fields, selfId, onChange }: { field: Field; fie
     get<AppDef>(`/t/${tid}/apps/${cfg.app_id}`).then(setSrc).catch(() => setSrc(null))
   }, [tid, cfg.app_id])
 
-  const targets = fields.filter((x) => x.code !== f.code && !['section', 'calc', 'lookup', 'file'].includes(x.type))
-  const srcFields = (src?.fields ?? []).filter((x) => x.type !== 'section')
+  const targets = fields.filter((x) => x.code !== f.code && !['section', 'related', 'calc', 'lookup', 'file'].includes(x.type))
+  const srcFields = (src?.fields ?? []).filter((x) => x.type !== 'section' && x.type !== 'related')
   return (
     <div className="stack sub-panel">
       <label>
@@ -476,6 +578,111 @@ function LookupProps({ field: f, fields, selfId, onChange }: { field: Field; fie
               </button>
             )}
           </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+const RELATED_KEY_TYPES = ['text', 'number', 'lookup', 'link', 'email', 'phone', 'autonumber', 'dropdown', 'radio']
+
+function RelatedProps({ field: f, fields, selfId, onChange }: { field: Field; fields: Field[]; selfId: number; onChange: (f: Field) => void }) {
+  const { tid } = useTenant()
+  const [apps, setApps] = useState<AppSummary[]>([])
+  const [src, setSrc] = useState<AppDef | null>(null)
+  const cfg = f.related ?? { app_id: 0, this_field: '', match_field: '', show_fields: [], limit: 10 }
+  const setCfg = (p: Partial<typeof cfg>) => onChange({ ...f, related: { ...cfg, ...p } })
+
+  useEffect(() => {
+    get(`/t/${tid}/apps`).then((r) => setApps(r.apps)).catch(() => {})
+  }, [tid])
+  useEffect(() => {
+    if (!cfg.app_id) return setSrc(null)
+    get<AppDef>(`/t/${tid}/apps/${cfg.app_id}`).then(setSrc).catch(() => setSrc(null))
+  }, [tid, cfg.app_id])
+
+  const thisFields = fields.filter((x) => x.code !== f.code && RELATED_KEY_TYPES.includes(x.type))
+  const srcFields = (src?.fields ?? []).filter((x) => x.type !== 'section' && x.type !== 'related')
+  const sortable = srcFields.filter((x) => !['table', 'checkbox', 'user'].includes(x.type))
+  return (
+    <div className="stack sub-panel">
+      <label>
+        参照するアプリ
+        <select value={cfg.app_id || ''} onChange={(e) => setCfg({ app_id: Number(e.target.value), this_field: '', match_field: '', show_fields: [] })}>
+          <option value="">選択してください</option>
+          {apps.map((a) => (
+            <option key={a.id} value={a.id}>
+              {a.name}
+              {a.id === selfId ? '（このアプリ）' : ''}
+            </option>
+          ))}
+        </select>
+      </label>
+      {src && (
+        <>
+          <label>
+            このアプリのフィールド
+            <select value={cfg.this_field} onChange={(e) => setCfg({ this_field: e.target.value })}>
+              <option value="">選択してください</option>
+              {thisFields.map((x) => (
+                <option key={x.code} value={x.code}>{x.label}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            参照先アプリのフィールド（一致条件）
+            <select value={cfg.match_field} onChange={(e) => setCfg({ match_field: e.target.value })}>
+              <option value="">選択してください</option>
+              {srcFields
+                .filter((x) => RELATED_KEY_TYPES.includes(x.type))
+                .map((x) => (
+                  <option key={x.code} value={x.code}>{x.label}</option>
+                ))}
+            </select>
+          </label>
+          <div>
+            <div className="label-like">一覧に表示するフィールド</div>
+            {srcFields.map((x) => (
+              <label key={x.code} className="row tight">
+                <input
+                  type="checkbox"
+                  checked={cfg.show_fields.includes(x.code)}
+                  onChange={(e) =>
+                    setCfg({ show_fields: e.target.checked ? [...cfg.show_fields, x.code] : cfg.show_fields.filter((c) => c !== x.code) })
+                  }
+                />
+                {x.label}
+              </label>
+            ))}
+          </div>
+          <div className="row tight">
+            <label>
+              並び替え
+              <select value={cfg.sort ?? ''} onChange={(e) => setCfg({ sort: e.target.value })}>
+                <option value="">レコード順</option>
+                {sortable.map((x) => (
+                  <option key={x.code} value={x.code}>{x.label}</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              並び順
+              <select value={cfg.order ?? 'desc'} onChange={(e) => setCfg({ order: e.target.value })} disabled={!cfg.sort}>
+                <option value="desc">降順</option>
+                <option value="asc">昇順</option>
+              </select>
+            </label>
+          </div>
+          <label>
+            表示件数
+            <input
+              type="number"
+              min={1}
+              max={100}
+              value={cfg.limit ?? 10}
+              onChange={(e) => setCfg({ limit: Number(e.target.value) || 10 })}
+            />
+          </label>
         </>
       )}
     </div>
@@ -666,7 +873,7 @@ function WorkflowEditor({ app, fields, settings, update }: { app: AppDef; fields
   const wf = settings.workflow
   const setWf = (p: Partial<typeof wf>) => update({ workflow: { ...wf, ...p } })
   const userFields = fields.filter((f) => f.type === 'user')
-  const condFields = fields.filter((f) => f.type !== 'section')
+  const condFields = fields.filter((f) => f.type !== 'section' && f.type !== 'related')
   const fakeApp = useMemo(() => ({ ...app, fields, settings }), [app, fields, settings])
 
   const setStatus = (i: number, s: StatusDef) => {
@@ -864,11 +1071,17 @@ function WebhookEditor({ app, settings, update, dirty }: { app: AppDef; settings
   const { tid } = useTenant()
   const hooks = settings.webhooks ?? []
   const [log, setLog] = useState<{ deliveries: Delivery[]; pending: number } | null>(null)
+  const [logError, setLogError] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<Record<string, string>>({})
   const setHook = (i: number, h: Partial<Webhook>) => update({ webhooks: hooks.map((x, j) => (j === i ? { ...x, ...h } : x)) })
   const saved = (id: string) => app.settings.webhooks?.some((h) => h.id === id)
 
-  const loadLog = () => get(`/t/${tid}/apps/${app.id}/webhook-deliveries`).then(setLog).catch(() => {})
+  const loadLog = () => {
+    setLogError(null)
+    return get(`/t/${tid}/apps/${app.id}/webhook-deliveries`)
+      .then(setLog)
+      .catch((e) => setLogError(errorMessage(e)))
+  }
   useEffect(() => {
     loadLog()
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -940,7 +1153,9 @@ function WebhookEditor({ app, settings, update, dirty }: { app: AppDef; settings
         {log && log.pending > 0 && <span className="muted small">再送待ち {log.pending}件</span>}
         <button className="btn small ghost" onClick={loadLog}>更新</button>
       </div>
-      {!log || log.deliveries.length === 0 ? (
+      {logError ? (
+        <ErrorBox error={logError} onRetry={loadLog} />
+      ) : !log || log.deliveries.length === 0 ? (
         <p className="muted small">まだ送信はありません</p>
       ) : (
         <div className="table-wrap">
@@ -970,7 +1185,7 @@ function WebhookEditor({ app, settings, update, dirty }: { app: AppDef; settings
   )
 }
 
-const SUB_TYPES: FieldType[] = ['text', 'textarea', 'number', 'calc', 'date', 'datetime', 'dropdown', 'radio', 'checkbox', 'user']
+const SUB_TYPES: FieldType[] = ['text', 'textarea', 'number', 'calc', 'date', 'datetime', 'dropdown', 'radio', 'checkbox', 'user', 'link', 'email', 'phone']
 
 /** テーブルの列の編集 */
 function TableColumns({ field: f, allFields, onChange }: { field: Field; allFields: Field[]; onChange: (f: Field) => void }) {
@@ -1045,15 +1260,20 @@ function TableColumns({ field: f, allFields, onChange }: { field: Field; allFiel
 function AppAutomations({ app }: { app: AppDef }) {
   const { tid } = useTenant()
   const [list, setList] = useState<Automation[] | null>(null)
-  useEffect(() => {
+  const [error, setError] = useState<string | null>(null)
+  const load = useCallback(() => {
+    setError(null)
     get(`/t/${tid}/automations?app_id=${app.id}`)
       .then((r) => setList(r.automations))
-      .catch(() => setList([]))
+      .catch((e) => setError(errorMessage(e)))
   }, [tid, app.id])
+  useEffect(load, [load])
   return (
     <div className="settings-body stack">
       <p className="muted small">このアプリのレコードが追加・更新されたとき、ステータスが変わったとき、決まった時刻などに、自動で処理を実行します。</p>
-      {list === null ? null : list.length === 0 ? (
+      {error ? (
+        <ErrorBox error={error} onRetry={load} />
+      ) : list === null ? null : list.length === 0 ? (
         <p className="muted">このアプリの自動化はまだありません。</p>
       ) : (
         <div className="auto-list">

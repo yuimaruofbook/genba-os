@@ -22,7 +22,7 @@ export interface TemplateSample {
   actions?: (string | { id: string; comment: string })[]
 }
 
-export const CATEGORIES = ['おすすめ', '総務・バックオフィス', '営業・顧客', 'サポート・CS', '建設・現場', '製造・品質', '人事・労務', '店舗・サービス'] as const
+export const CATEGORIES = ['おすすめ', '総務・バックオフィス', '経理・財務', '給与・社会保険', '法務・コンプライアンス', '営業・顧客', 'サポート・CS', '建設・現場', '製造・品質', '人事・労務', '店舗・サービス'] as const
 export type Category = (typeof CATEGORIES)[number]
 
 export interface Template {
@@ -150,6 +150,19 @@ export function stageFlow(steps: [string, string, string?][], reopen = true): Ap
   return { enabled: true, statuses, actions }
 }
 
+/** 自由な形のフロー用: ステータス（who = 'creator' / ユーザー項目コード / 省略で担当者なし） */
+export const st = (name: string, who?: string): StatusDef => ({
+  name,
+  assignee: who === 'creator' ? { type: 'creator' } : who ? { type: 'field', value: who } : { type: 'none' },
+})
+/** 自由な形のフロー用: アクション（既定は担当者が実行） */
+export const act = (id: string, name: string, from: string, to: string, o: Partial<ActionDef> = {}): ActionDef => ({ id, name, from, to, executor: 'assignee', ...o })
+export const flow = (statuses: StatusDef[], actions: ActionDef[]): AppSettings['workflow'] => ({ enabled: true, statuses, actions })
+/** 既存フローの特定アクションに実行条件を付ける */
+export function withCondition(wf: AppSettings['workflow'], actionId: string, condition: Condition): AppSettings['workflow'] {
+  return { ...wf, actions: wf.actions.map((a) => (a.id === actionId ? { ...a, condition } : a)) }
+}
+
 // ---------------------------------------------------------------- ビュー
 
 type Sort = { field: string; dir: 'asc' | 'desc' }
@@ -165,6 +178,7 @@ export const isStatus = (s: string): Condition => ({ field: '$status', op: 'eq',
 export const notStatus = (s: string): Condition => ({ field: '$status', op: 'ne', value: s })
 export const eq = (field: string, value: unknown): Condition => ({ field, op: 'eq', value })
 export const ne = (field: string, value: unknown): Condition => ({ field, op: 'ne', value })
+export const cmp = (field: string, op: 'gt' | 'gte' | 'lt' | 'lte' | 'contains' | 'in' | 'empty' | 'not_empty', value: unknown = ''): Condition => ({ field, op, value })
 
 // ---------------------------------------------------------------- 自動化
 

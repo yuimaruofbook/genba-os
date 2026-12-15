@@ -1,29 +1,44 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { post } from './api'
 import { Icon } from './components/icons'
-import { Loading, Modal } from './components/ui'
+import { ErrorBoundary, ErrorBox, Loading, Modal } from './components/ui'
 import { ConfirmHost, ToastHost } from './feedback'
-import { Assistant } from './components/Assistant'
 import { isTyping } from './keys'
-import { Admin } from './pages/Admin'
-import { AppEditor } from './pages/AppEditor'
-import { AutomationEditor, AutomationList } from './pages/Automations'
-import { Developer } from './pages/Developer'
-import { AppNew } from './pages/AppNew'
-import { ForgotPassword, Login, ResetPassword, Signup } from './pages/Auth'
-import { Home } from './pages/Home'
-import { Account, NotFound, Notifications } from './pages/Misc'
-import { Org } from './pages/Org'
-import { RecordList } from './pages/RecordList'
-import { RecordDetailPage, RecordNew } from './pages/RecordPages'
 import { match, navigate, useRoute } from './router'
 import { TenantProvider, useSession, useTenant } from './session'
 import { applyTheme, getTheme, type ThemeMode } from './theme'
 
+const Assistant = lazy(() => import('./components/Assistant').then((m) => ({ default: m.Assistant })))
+const Admin = lazy(() => import('./pages/Admin').then((m) => ({ default: m.Admin })))
+const AppEditor = lazy(() => import('./pages/AppEditor').then((m) => ({ default: m.AppEditor })))
+const AutomationEditor = lazy(() => import('./pages/Automations').then((m) => ({ default: m.AutomationEditor })))
+const AutomationList = lazy(() => import('./pages/Automations').then((m) => ({ default: m.AutomationList })))
+const Developer = lazy(() => import('./pages/Developer').then((m) => ({ default: m.Developer })))
+const Integrations = lazy(() => import('./pages/Integrations').then((m) => ({ default: m.Integrations })))
+const AppNew = lazy(() => import('./pages/AppNew').then((m) => ({ default: m.AppNew })))
+const ForgotPassword = lazy(() => import('./pages/Auth').then((m) => ({ default: m.ForgotPassword })))
+const Login = lazy(() => import('./pages/Auth').then((m) => ({ default: m.Login })))
+const ResetPassword = lazy(() => import('./pages/Auth').then((m) => ({ default: m.ResetPassword })))
+const Setup = lazy(() => import('./pages/Auth').then((m) => ({ default: m.Setup })))
+const Signup = lazy(() => import('./pages/Auth').then((m) => ({ default: m.Signup })))
+const VerifyEmail = lazy(() => import('./pages/Auth').then((m) => ({ default: m.VerifyEmail })))
+const Home = lazy(() => import('./pages/Home').then((m) => ({ default: m.Home })))
+const Account = lazy(() => import('./pages/Misc').then((m) => ({ default: m.Account })))
+const NotFound = lazy(() => import('./pages/Misc').then((m) => ({ default: m.NotFound })))
+const Notifications = lazy(() => import('./pages/Misc').then((m) => ({ default: m.Notifications })))
+const Org = lazy(() => import('./pages/Org').then((m) => ({ default: m.Org })))
+const RecordList = lazy(() => import('./pages/RecordList').then((m) => ({ default: m.RecordList })))
+const RecordDetailPage = lazy(() => import('./pages/RecordPages').then((m) => ({ default: m.RecordDetailPage })))
+const RecordNew = lazy(() => import('./pages/RecordPages').then((m) => ({ default: m.RecordNew })))
+
 export default function App() {
   return (
     <>
-      <Routes />
+      <Suspense fallback={<Loading />}>
+        <ErrorBoundary>
+          <Routes />
+        </ErrorBoundary>
+      </Suspense>
       <ToastHost />
       <ConfirmHost />
     </>
@@ -31,18 +46,21 @@ export default function App() {
 }
 
 function Routes() {
-  const { me, loading, offline, noLogin, refresh } = useSession()
+  const { me, loading, offline, noLogin, setup, refresh } = useSession()
   const { path, query } = useRoute()
 
   const invite = match('/invite/:token', path)
   if (loading) return <Loading />
   if (offline && !me) return <Offline onRetry={refresh} />
+  if (setup) return <Setup />
   if (invite) return <Signup invite={invite.token} />
   const reset = match('/reset/:token', path)
+  const verify = match('/verify/:token', path)
   if (!noLogin) {
     if (reset) return <ResetPassword token={reset.token} />
+    if (verify) return <VerifyEmail token={verify.token} />
     if (path === '/forgot') return <ForgotPassword />
-  } else if (reset || path === '/forgot') {
+  } else if (reset || verify || path === '/forgot') {
     navigate('/')
     return <Loading />
   }
@@ -83,10 +101,11 @@ function TenantRoutes({ sub, query }: { sub: string; query: URLSearchParams }) {
   if ((m = match('/automations/:id', sub))) return <AutomationEditor key={m.id} id={Number(m.id)} query={query} />
   if (sub === '/admin') return <Admin query={query} />
   if (sub === '/developer') return <Developer />
+  if (sub === '/integrations') return <Integrations />
   if ((m = match('/apps/:aid', sub))) return <RecordList key={m.aid + query.toString()} aid={Number(m.aid)} query={query} />
   if ((m = match('/apps/:aid/settings', sub))) return <AppEditor key={m.aid} aid={Number(m.aid)} />
   if ((m = match('/apps/:aid/records/new', sub)))
-    return <RecordNew key={sub + query.toString()} aid={Number(m.aid)} copyFrom={query.get('copy') ? Number(query.get('copy')) : undefined} />
+    return <RecordNew key={sub + query.toString()} aid={Number(m.aid)} copyFrom={query.get('copy') ? Number(query.get('copy')) : undefined} prefill={query.get('prefill') ?? undefined} />
   if ((m = match('/apps/:aid/records/:rid', sub))) return <RecordDetailPage key={sub} aid={Number(m.aid)} rid={Number(m.rid)} />
   return <NotFound />
 }
@@ -94,12 +113,14 @@ function TenantRoutes({ sub, query }: { sub: string; query: URLSearchParams }) {
 
 function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
   const { me, setMe, noLogin } = useSession()
-  const { tid, unread, apps, isAdmin, aiEnabled } = useTenant()
+  const { tid, unread, apps, appsError, reloadApps, tenantError, reload, isAdmin, aiEnabled } = useTenant()
   const [drawer, setDrawer] = useState(false)
   const [assistant, setAssistant] = useState(false)
   const [palette, setPalette] = useState(false)
   const [help, setHelp] = useState(false)
   const [menu, setMenu] = useState(false)
+  const userMenuRef = useRef<HTMLDivElement>(null)
+  const userBtnRef = useRef<HTMLButtonElement>(null)
   const [appFilter, setAppFilter] = useState('')
   const [theme, setTheme] = useState<ThemeMode>(getTheme)
   const { path } = useRoute()
@@ -108,6 +129,26 @@ function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
     setDrawer(false)
     setMenu(false)
   }, [path])
+
+  // ユーザーメニュー: 外側クリックと Escape でも閉じる（Escape 時はボタンへフォーカスを戻す）
+  useEffect(() => {
+    if (!menu) return
+    const onDown = (e: MouseEvent) => {
+      if (userMenuRef.current && !userMenuRef.current.contains(e.target as Node)) setMenu(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMenu(false)
+        userBtnRef.current?.focus()
+      }
+    }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [menu])
 
   useEffect(() => {
     const on = (e: KeyboardEvent) => {
@@ -152,6 +193,9 @@ function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
       <a href={`#/t/${tid}/automations`} className={'side-link' + (sub.startsWith('/automations') ? ' active' : '')}>
         <Icon name="zap" /> 自動化
       </a>
+      <a href={`#/t/${tid}/integrations`} className={'side-link' + (sub === '/integrations' ? ' active' : '')}>
+        <Icon name="plug" /> 外部連携
+      </a>
       <a href={`#/t/${tid}/developer`} className={'side-link' + (sub === '/developer' ? ' active' : '')}>
         <Icon name="link" /> API・連携
       </a>
@@ -173,7 +217,8 @@ function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
         <input className="side-filter" placeholder="アプリを絞り込み" value={appFilter} onChange={(e) => setAppFilter(e.target.value)} />
       )}
       <div className="side-apps">
-        {apps === null && <div className="skeleton-line" />}
+        {appsError && <ErrorBox error={appsError} onRetry={reloadApps} />}
+        {apps === null && !appsError && <div className="skeleton-line" />}
         {apps?.length === 0 && (
           <a href={`#/t/${tid}/apps/new`} className="side-link muted">
             <Icon name="sparkles" /> 最初のアプリを作成
@@ -219,8 +264,8 @@ function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
         </button>
         {nav}
         <div className="side-foot">
-          <div className="user-menu">
-            <button className="user-btn" onClick={() => setMenu(!menu)} aria-expanded={menu}>
+          <div className="user-menu" ref={userMenuRef}>
+            <button ref={userBtnRef} className="user-btn" onClick={() => setMenu(!menu)} aria-expanded={menu} aria-haspopup="menu">
               <span className="avatar sm">{me?.user.name.slice(0, 1)}</span>
               <span className="ellipsis-text">{me?.user.name}</span>
               <Icon name="chevronDown" size={14} />
@@ -264,7 +309,10 @@ function Shell({ sub, children }: { sub: string; children: React.ReactNode }) {
             {unread > 0 && <span className="dot" />}
           </a>
         </header>
-        <main className="main">{children}</main>
+        <main className="main">
+          {tenantError && <ErrorBox error={tenantError} onRetry={() => reload().catch(() => {})} />}
+          {children}
+        </main>
       </div>
       {palette && (
         <CommandPalette
@@ -350,6 +398,7 @@ function CommandPalette({
       { id: 'notif', label: '通知', icon: <Icon name="bell" />, run: go(`/t/${tid}/notifications`) },
       { id: 'org', label: '組織・メンバー', icon: <Icon name="users" />, run: go(`/t/${tid}/org`) },
       { id: 'automations', label: '自動化', icon: <Icon name="zap" />, run: go(`/t/${tid}/automations`) },
+      { id: 'integrations', label: '外部連携（Chatwork・LINE・kintone・MCP など）', icon: <Icon name="plug" />, run: go(`/t/${tid}/integrations`) },
       { id: 'developer', label: 'API・連携（MCP / REST）', icon: <Icon name="link" />, run: go(`/t/${tid}/developer`) },
       { id: 'admin', label: '管理コンソール', icon: <Icon name="settings" />, run: go(`/t/${tid}/admin`) },
       { id: 'account', label: 'アカウント設定', icon: <Icon name="user" />, run: go(`/t/${tid}/account`) },

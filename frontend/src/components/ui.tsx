@@ -1,18 +1,80 @@
-import { useEffect, type ReactNode } from 'react'
+import { Component, useEffect, useId, useRef, type ErrorInfo, type ReactNode, type RefObject } from 'react'
 import { useTenant } from '../session'
 import { Icon } from './icons'
 
-export function Modal({ title, onClose, children, footer, wide }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [contenteditable="true"], [tabindex]:not([tabindex="-1"])'
+
+function focusablesIn(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => el.getClientRects().length > 0)
+}
+
+/** 開いているダイアログの積み上げ（末尾が最前面。Escape / Tab は最前面だけが処理する） */
+const dialogStack: symbol[] = []
+
+/** ダイアログ用: 開いたら中へフォーカス移動、Tab を中へ閉じ込め、Escape で閉じ、閉じたら元の要素へ戻す */
+export function useDialogFocus(containerRef: RefObject<HTMLElement | null>, onClose: () => void, initialFocus?: () => HTMLElement | null, enabled = true) {
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
   useEffect(() => {
-    const on = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
-    window.addEventListener('keydown', on)
-    return () => window.removeEventListener('keydown', on)
-  }, [onClose])
+    if (!enabled) return
+    const node = containerRef.current
+    if (!node) return
+    const entry = Symbol('dialog')
+    dialogStack.push(entry)
+    const prev = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
+    const alreadyInside = document.activeElement instanceof HTMLElement && node.contains(document.activeElement)
+    const target =
+      initialFocus?.() ??
+      (alreadyInside
+        ? (document.activeElement as HTMLElement)
+        : node.querySelector<HTMLElement>('.modal-body input:not([disabled]), .modal-body textarea:not([disabled]), .modal-body select:not([disabled])') ??
+          focusablesIn(node.querySelector<HTMLElement>('.modal-body') ?? node)[0] ??
+          focusablesIn(node)[0] ??
+          node)
+    target.focus()
+    const onKey = (e: KeyboardEvent) => {
+      if (dialogStack[dialogStack.length - 1] !== entry) return
+      if (e.key === 'Escape') {
+        closeRef.current()
+        return
+      }
+      if (e.key !== 'Tab') return
+      const list = focusablesIn(node)
+      if (!list.length) {
+        e.preventDefault()
+        node.focus()
+        return
+      }
+      const active = document.activeElement
+      if (e.shiftKey && (active === list[0] || !node.contains(active))) {
+        e.preventDefault()
+        list[list.length - 1].focus()
+      } else if (!e.shiftKey && (active === list[list.length - 1] || !node.contains(active))) {
+        e.preventDefault()
+        list[0].focus()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      const i = dialogStack.indexOf(entry)
+      if (i >= 0) dialogStack.splice(i, 1)
+      prev?.focus()
+    }
+    // 開いた時だけ動く（onClose の同一性の変化で再実行しない）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabled])
+}
+
+export function Modal({ title, onClose, children, footer, wide }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
+  const titleId = useId()
+  const dialogRef = useRef<HTMLDivElement>(null)
+  useDialogFocus(dialogRef, onClose)
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={'modal' + (wide ? ' wide' : '')} role="dialog" aria-label={title}>
+      <div ref={dialogRef} tabIndex={-1} className={'modal' + (wide ? ' wide' : '')} role="dialog" aria-modal="true" aria-labelledby={titleId}>
         <div className="modal-head">
-          <h3>{title}</h3>
+          <h3 id={titleId}>{title}</h3>
           <button className="icon-btn" onClick={onClose} aria-label="閉じる">
             <Icon name="x" />
           </button>
@@ -24,9 +86,58 @@ export function Modal({ title, onClose, children, footer, wide }: { title: strin
   )
 }
 
-export function ErrorBox({ error }: { error: string | null }) {
+export function ErrorBox({ error, onRetry }: { error: string | null; onRetry?: () => void }) {
   if (!error) return null
-  return <div className="error-box">{error}</div>
+  return (
+    <div className="error-box" role="alert">
+      {error}
+      {onRetry && (
+        <button className="btn small" onClick={onRetry}>
+          再試行
+        </button>
+      )}
+    </div>
+  )
+}
+
+const CHUNK_ERROR_PATTERNS = ['Failed to fetch dynamically imported module', 'Importing a module script failed', 'error loading dynamically imported module']
+const CHUNK_RELOAD_KEY = 'genba.chunk-reload'
+
+/** 描画中の例外で画面全体が落ちないようにする。古いチャンクの読み込み失敗は一度だけ自動リロードする */
+export class ErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+
+  componentDidCatch(error: Error, _info: ErrorInfo) {
+    const message = error?.message ?? String(error)
+    if (!CHUNK_ERROR_PATTERNS.some((p) => message.includes(p))) return
+    try {
+      // ループ防止: 1セッションで1回だけ自動リロードし、直らなければ下のフォールバックを表示する
+      if (!sessionStorage.getItem(CHUNK_RELOAD_KEY)) {
+        sessionStorage.setItem(CHUNK_RELOAD_KEY, '1')
+        location.reload()
+      }
+    } catch {
+      /* sessionStorage が使えない場合はフォールバックの再読み込みボタンに委ねる */
+    }
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children
+    return (
+      <div className="page narrow">
+        <div className="error-box" role="alert">
+          画面の表示中にエラーが発生しました
+          <button className="btn small" onClick={() => location.reload()}>
+            再読み込み
+          </button>
+        </div>
+      </div>
+    )
+  }
 }
 
 export function Loading() {

@@ -47,6 +47,11 @@ export const FIELD_TYPE_LABELS: Record<string, string> = {
   calc: '計算',
   section: 'グループ見出し',
   table: 'テーブル（明細）',
+  link: 'リンク（URL）',
+  email: 'メールアドレス',
+  phone: '電話番号',
+  autonumber: '自動採番',
+  related: '関連レコード一覧',
 }
 
 export const FIELD_TYPE_ICONS: Record<string, string> = {
@@ -64,6 +69,11 @@ export const FIELD_TYPE_ICONS: Record<string, string> = {
   calc: 'ƒx',
   section: '§',
   table: '▦',
+  link: '🌐',
+  email: '✉',
+  phone: '☎',
+  autonumber: '#',
+  related: '📇',
 }
 
 export const SYSTEM_FIELDS = [

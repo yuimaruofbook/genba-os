@@ -35,28 +35,36 @@ fn is_local_host(h: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-async fn resolve_actor(st: &AppState, headers: &HeaderMap) -> Result<(String, String), Response> {
+/// 読み取り専用トークンで使えるツール（許可リスト。新しいツールは既定で書き込み扱い）
+const READ_TOOLS: &[&str] = &["list_apps", "describe_app", "search_records", "get_record", "aggregate", "list_automations", "list_connections"];
+
+async fn resolve_actor(st: &AppState, headers: &HeaderMap) -> Result<(String, String, Option<String>), Response> {
     let deny = |code: StatusCode, msg: &str| (code, Json(json!({"error": msg}))).into_response();
     if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         let token = auth.strip_prefix("Bearer ").unwrap_or("").trim().to_string();
         let hash = sha256_hex(&token);
-        let found: Option<(String, String)> = st
+        let found: Option<(String, String, String)> = st
             .store
             .control
             .call(move |c| {
                 let r = c
-                    .query_row("SELECT user_id, tenant_id, id FROM api_tokens WHERE token_hash = ?1", [&hash], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                    .query_row("SELECT user_id, tenant_id, id, COALESCE(scope, 'write'), expires_at FROM api_tokens WHERE token_hash = ?1", [&hash], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?))
                     })
                     .optional()?;
-                if let Some((_, _, id)) = &r {
+                if let Some((_, _, _, _, Some(e))) = &r {
+                    if e < &now() {
+                        return Ok(None);
+                    }
+                }
+                if let Some((_, _, id, _, _)) = &r {
                     c.execute("UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2", rusqlite::params![now(), id])?;
                 }
-                Ok(r.map(|(u, t, _)| (u, t)))
+                Ok(r.map(|(u, t, _, s, _)| (u, t, s)))
             })
             .await
             .map_err(|_| deny(StatusCode::INTERNAL_SERVER_ERROR, "token lookup failed"))?;
-        return found.ok_or_else(|| deny(StatusCode::UNAUTHORIZED, "API トークンが無効です"));
+        return found.map(|(u, t, s)| (u, t, Some(s))).ok_or_else(|| deny(StatusCode::UNAUTHORIZED, "API トークンが無効です"));
     }
     // トークンなし: ログインなしモードかつローカル接続のときだけ、ローカルユーザーとして扱う
     let host_ok = headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(is_local_host).unwrap_or(false);
@@ -77,7 +85,7 @@ async fn resolve_actor(st: &AppState, headers: &HeaderMap) -> Result<(String, St
         })
         .await
         .map_err(|_| deny(StatusCode::INTERNAL_SERVER_ERROR, "lookup failed"))?;
-    found.ok_or_else(|| deny(StatusCode::UNAUTHORIZED, "先にブラウザで現場OSを一度開いてください"))
+    found.map(|(u, t)| (u, t, None)).ok_or_else(|| deny(StatusCode::UNAUTHORIZED, "先にブラウザで現場OSを一度開いてください"))
 }
 
 /// GET /api/mcp はサーバー発のストリームを提供しない（JSON 応答のみ）
@@ -97,7 +105,7 @@ pub async fn handle(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
     if !ct.starts_with("application/json") {
         return (StatusCode::UNSUPPORTED_MEDIA_TYPE, Json(json!({"error": "Content-Type: application/json が必要です"}))).into_response();
     }
-    let (uid, tid) = match resolve_actor(&st, &headers).await {
+    let (uid, tid, scope) = match resolve_actor(&st, &headers).await {
         Ok(x) => x,
         Err(r) => return r,
     };
@@ -105,10 +113,11 @@ pub async fn handle(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
         Ok(v) => v,
         Err(_) => return Json(rpc_error(Value::Null, -32700, "Parse error")).into_response(),
     };
-    let ctx = match ctx_for_user(&st, &tid, &uid, None).await {
+    let mut ctx = match ctx_for_user(&st, &tid, &uid, None).await {
         Ok(c) => c,
         Err(_) => return (StatusCode::FORBIDDEN, Json(json!({"error": "組織に所属していません"}))).into_response(),
     };
+    ctx.user.token_scope = scope;
     let out = match msg {
         Value::Array(items) => {
             let mut res = Vec::new();
@@ -210,6 +219,10 @@ pub fn tools() -> Value {
         {"name": "create_app", "title": "アプリ作成", "description": "新しい業務アプリを作る。fields は [{code, label, type, required?, options?, unit?, expression?, width?}]。type: text textarea number date datetime radio checkbox dropdown user file calc section",
          "inputSchema": obj(json!({"name": {"type": "string"}, "description": {"type": "string"}, "icon": {"type": "string"}, "fields": {"type": "array", "items": {"type": "object"}}}), &["name", "fields"])},
         {"name": "list_automations", "title": "自動化一覧", "description": "自動化（ワークフロー）の一覧と直近の実行状況", "inputSchema": obj(json!({"app_id": {"type": "integer"}}), &[]), "annotations": ro},
+        {"name": "list_connections", "title": "外部連携の一覧", "description": "組織が登録した外部サービス（Chatwork・LINE・Slack・kintone・Backlog・freee などの API / MCP サーバー）のうち、AI からの利用が許可されたものと、その操作（操作 ID・パラメーター / ツール名・入力スキーマ）を返す",
+         "inputSchema": obj(json!({}), &[]), "annotations": ro},
+        {"name": "call_connection", "title": "外部連携を実行", "description": "登録済みの外部サービスの操作を実行する（例: Chatwork に投稿、LINE に送信、郵便番号から住所を取得、外部 MCP サーバーのツール）。operation は list_connections の operations[].id、arguments はそのパラメーター",
+         "inputSchema": obj(json!({"connection_id": {"type": "integer"}, "operation": {"type": "string"}, "arguments": {"type": "object"}}), &["connection_id", "operation"])},
         {"name": "run_automation", "title": "自動化を実行", "description": "自動化を今すぐ実行し、各ステップの結果を返す",
          "inputSchema": obj(json!({"automation_id": {"type": "integer"}, "record_id": {"type": "integer"}, "body": {"type": "object"}}), &["automation_id"])},
     ])
@@ -221,7 +234,7 @@ fn arg_i64(a: &Value, k: &str) -> Result<i64, String> {
 
 fn e(err: AppError) -> String {
     match err {
-        AppError::BadRequest(m) | AppError::Forbidden(m) | AppError::Conflict(m) => m,
+        AppError::BadRequest(m) | AppError::Forbidden(m) | AppError::Conflict(m) | AppError::PayloadTooLarge(m) => m,
         AppError::NotFound => "見つかりません（存在しないか、権限がありません）".into(),
         AppError::Validation(fs) => format!("入力エラー: {}", fs.iter().map(|f| format!("{}: {}", f.field, f.message)).collect::<Vec<_>>().join(" / ")),
         AppError::Unauthorized => "認証が必要です".into(),
@@ -235,6 +248,9 @@ fn from<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, String> {
 }
 
 pub async fn call_tool(st: &AppState, ctx: &TenantCtx, name: &str, a: &Value) -> Result<Value, String> {
+    if ctx.user.is_read_only() && !READ_TOOLS.contains(&name) {
+        return Err("読み取り専用トークンでは読み取りしかできません".into());
+    }
     let tid = ctx.tid.clone();
     let filters_str = |v: &Value| if v.is_array() { Some(v.to_string()) } else { None };
     Ok(match name {
@@ -317,6 +333,8 @@ pub async fn call_tool(st: &AppState, ctx: &TenantCtx, name: &str, a: &Value) ->
             let body = from(json!({"record_id": a["record_id"], "body": a["body"]}))?;
             automation::run_now(State(st.clone()), ctx.dup(), Path((tid, id)), Some(Json(body))).await.map_err(e)?.0
         }
+        "list_connections" => crate::integrations::agent_list(ctx).await?,
+        "call_connection" => crate::integrations::agent_call(st, ctx, a).await?,
         _ => return Err(format!("未対応のツールです: {name}")),
     })
 }

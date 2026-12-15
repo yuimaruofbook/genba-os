@@ -1,10 +1,17 @@
 //! 管理コンソール用の集計（組織の利用状況・自動化の健全性・ストレージ）
 
-use axum::{extract::State, Json};
+use std::path::{Path, PathBuf};
+
+use axum::{
+    extract::{Path as AxumPath, State},
+    http::header,
+    response::{IntoResponse, Response},
+    Json,
+};
 use rusqlite::params;
 use serde_json::{json, Value};
 
-use crate::{ai, auth::TenantCtx, error::AppResult, AppState};
+use crate::{ai, auth::TenantCtx, db::{audit, Db}, error::{AppError, AppResult}, util::{is_valid_id, now}, AppState};
 
 fn dir_size(p: &std::path::Path) -> u64 {
     std::fs::read_dir(p)
@@ -100,4 +107,243 @@ pub async fn overview(State(st): State<AppState>, ctx: TenantCtx) -> AppResult<J
         "webhook_allow_private": st.config.webhook_allow_private,
     });
     Ok(Json(v))
+}
+
+// ---------- バックアップ（テナントDBのスナップショット。添付ファイル files/ は含まない） ----------
+
+/// 保持する世代数（新しい順にこの件数だけ残す）
+const BACKUP_KEEP: usize = 14;
+
+fn backups_dir(st: &AppState, tid: &str) -> PathBuf {
+    st.config.data_dir.join("backups").join(tid)
+}
+
+fn backup_name_at(t: chrono::DateTime<chrono::Utc>) -> String {
+    format!("{}.sqlite3", t.format("%Y%m%d-%H%M%S"))
+}
+
+/// 生成名（YYYYMMDD-HHMMSS.sqlite3）のみ許可する。パス区切り・余分な文字は弾く
+fn is_valid_backup_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 23
+        && b[8] == b'-'
+        && b[..8].iter().all(|c| c.is_ascii_digit())
+        && b[9..15].iter().all(|c| c.is_ascii_digit())
+        && &b[15..] == b".sqlite3"
+}
+
+/// (名前, サイズ, 作成日時RFC3339) を新しい順に返す
+fn backup_entries(dir: &Path) -> Vec<(String, u64, String)> {
+    let mut v: Vec<(String, u64, String)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !is_valid_backup_name(&name) {
+                continue;
+            }
+            if let Ok(m) = e.metadata() {
+                if !m.is_file() {
+                    continue;
+                }
+                let created = m
+                    .modified()
+                    .ok()
+                    .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                    .unwrap_or_default();
+                v.push((name, m.len(), created));
+            }
+        }
+    }
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v
+}
+
+fn prune_backups(dir: &Path) {
+    for (name, _, _) in backup_entries(dir).into_iter().skip(BACKUP_KEEP) {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+/// VACUUM INTO で一貫性のあるスナップショットを作る（手動・自動共通）
+async fn create_backup_for(st: &AppState, tid: &str, db: &Db) -> AppResult<Value> {
+    let dir = backups_dir(st, tid);
+    let mut name = String::new();
+    let mut path = PathBuf::new();
+    for _ in 0..5 {
+        name = backup_name_at(chrono::Utc::now());
+        path = dir.join(&name);
+        if !path.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    }
+    if path.exists() {
+        return Err(AppError::Internal("backup file already exists".into()));
+    }
+    let created_at = now();
+    let sql_path = path.display().to_string().replace('\'', "''");
+    let p2 = path.clone();
+    let size = db
+        .call(move |c| {
+            if let Some(parent) = p2.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            c.execute_batch(&format!("VACUUM INTO '{sql_path}'"))?;
+            Ok(std::fs::metadata(&p2)?.len())
+        })
+        .await?;
+    prune_backups(&dir);
+    Ok(json!({"name": name, "size": size, "created_at": created_at, "includes_files": false}))
+}
+
+pub async fn create_backup(State(st): State<AppState>, ctx: TenantCtx) -> AppResult<Json<Value>> {
+    ctx.require_session()?;
+    ctx.require_admin()?;
+    let v = create_backup_for(&st, &ctx.tid, &ctx.db).await?;
+    let (tid, uid) = (ctx.tid.clone(), ctx.user.id.clone());
+    let target = v["name"].as_str().unwrap_or("").to_string();
+    let size = v["size"].clone();
+    ctx.db.call(move |c| audit(c, &tid, &uid, "backup.create", &target, json!({"size": size}))).await?;
+    Ok(Json(v))
+}
+
+pub async fn list_backups(State(st): State<AppState>, ctx: TenantCtx) -> AppResult<Json<Value>> {
+    ctx.require_admin()?;
+    let entries = backup_entries(&backups_dir(&st, &ctx.tid));
+    let backups: Vec<Value> = entries.iter().map(|(name, size, created_at)| json!({"name": name, "size": size, "created_at": created_at})).collect();
+    let last_success_at = backups.first().and_then(|b| b["created_at"].as_str()).filter(|s| !s.is_empty()).map(String::from);
+    Ok(Json(json!({"backups": backups, "includes_files": false, "last_success_at": last_success_at})))
+}
+
+pub async fn download_backup(State(st): State<AppState>, ctx: TenantCtx, AxumPath((_, name)): AxumPath<(String, String)>) -> AppResult<Response> {
+    ctx.require_session()?;
+    ctx.require_admin()?;
+    if !is_valid_backup_name(&name) {
+        return Err(AppError::NotFound);
+    }
+    let path = backups_dir(&st, &ctx.tid).join(&name);
+    let size = tokio::fs::metadata(&path).await.map(|m| m.len()).map_err(|_| AppError::NotFound)?;
+    let (tid, uid) = (ctx.tid.clone(), ctx.user.id.clone());
+    let name2 = name.clone();
+    ctx.db.call(move |c| audit(c, &tid, &uid, "backup.download", &name2, json!({"size": size}))).await?;
+    // ファイル全体をメモリに載せずストリーミングで返す
+    use tower::ServiceExt;
+    let svc = tower_http::services::ServeFile::new(path);
+    let resp = svc
+        .oneshot(axum::http::Request::new(axum::body::Body::empty()))
+        .await
+        .map_err(|e| AppError::Internal(format!("backup download: {e:?}")))?;
+    if resp.status() != axum::http::StatusCode::OK {
+        return Err(AppError::NotFound);
+    }
+    let (mut parts, body) = resp.into_parts();
+    parts.headers.insert(header::CONTENT_TYPE, "application/vnd.sqlite3".parse().expect("static header"));
+    parts.headers.insert(
+        header::CONTENT_DISPOSITION,
+        format!("attachment; filename=\"{name}\"").parse().expect("static header"),
+    );
+    Ok(axum::response::Response::from_parts(parts, axum::body::Body::new(body)).into_response())
+}
+
+/// 日次メンテナンス: 全テナントの自動バックアップ＋400日より古い監査ログの削除
+pub async fn run_daily_maintenance(st: AppState) {
+    let tids: Vec<String> = match st
+        .store
+        .control
+        .read(|c| {
+            let mut s = c.prepare("SELECT id FROM tenants ORDER BY id")?;
+            let rows = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("daily maintenance: list tenants failed: {e:?}");
+            return;
+        }
+    };
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(400)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for tid in tids {
+        let db = match st.store.tenant(&tid) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!("daily maintenance: tenant {tid} skipped: {e:?}");
+                continue;
+            }
+        };
+        let (t2, cut2) = (tid.clone(), cutoff.clone());
+        if let Err(e) = db
+            .call(move |c| {
+                c.execute("DELETE FROM audit_logs WHERE tenant_id = ?1 AND created_at < ?2", params![t2, cut2])?;
+                Ok(())
+            })
+            .await
+        {
+            tracing::warn!("daily maintenance: audit pruning failed for tenant {tid}: {e:?}");
+        }
+        // 孤児ファイルの削除: レコードにも変更履歴にも参照されておらず24時間以上前のもの。
+        // files.record_id が残っているもの（履歴から復元されうるもの含む）は削除しない。
+        let orphan_cutoff = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let (t3, cut3) = (tid.clone(), orphan_cutoff);
+        match db
+            .call(move |c| {
+                let ids: Vec<String> = {
+                    let mut s = c.prepare(
+                        "SELECT f.id FROM files f WHERE f.tenant_id = ?1 AND f.created_at < ?2 AND f.record_id IS NULL \
+                         AND NOT EXISTS (SELECT 1 FROM records r, json_each(r.data) j, json_each(j.value) ff \
+                             WHERE r.tenant_id = f.tenant_id AND r.app_id = f.app_id AND j.type = 'array' AND ff.type = 'object' \
+                             AND json_extract(ff.value, '$.id') = f.id) \
+                         AND NOT EXISTS (SELECT 1 FROM record_history h WHERE h.tenant_id = f.tenant_id AND h.app_id = f.app_id \
+                             AND h.detail LIKE '%' || f.id || '%')",
+                    )?;
+                    let x = s.query_map(params![t3, cut3], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?; x
+                };
+                for id in &ids {
+                    c.execute("DELETE FROM files WHERE tenant_id = ?1 AND id = ?2", params![t3, id])?;
+                }
+                Ok(ids)
+            })
+            .await
+        {
+            Ok(ids) => {
+                if !ids.is_empty() {
+                    let dir = st.store.files_dir(&tid);
+                    for id in &ids {
+                        if is_valid_id(id) {
+                            let _ = tokio::fs::remove_file(dir.join(id)).await;
+                        }
+                    }
+                    tracing::info!("daily maintenance: deleted {} orphan files for tenant {tid}", ids.len());
+                }
+            }
+            Err(e) => tracing::warn!("daily maintenance: orphan file cleanup failed for tenant {tid}: {e:?}"),
+        }
+        match create_backup_for(&st, &tid, &db).await {
+            Ok(v) => tracing::info!("daily backup created for tenant {tid}: {}", v["name"]),
+            Err(e) => tracing::warn!("daily backup failed for tenant {tid}: {e:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_name_validation() {
+        assert!(is_valid_backup_name("20261212-143000.sqlite3"));
+        assert!(is_valid_backup_name("19700101-000000.sqlite3"));
+        assert!(!is_valid_backup_name("../20261212-143000.sqlite3"));
+        assert!(!is_valid_backup_name("..\\20261212-143000.sqlite3"));
+        assert!(!is_valid_backup_name("20261212-143000.sqlite3 "));
+        assert!(!is_valid_backup_name(" 20261212-143000.sqlite3"));
+        assert!(!is_valid_backup_name("2026121-143000.sqlite3"));
+        assert!(!is_valid_backup_name("20261212_143000.sqlite3"));
+        assert!(!is_valid_backup_name("20261212-14300.sqlite3"));
+        assert!(!is_valid_backup_name("20261212-143000.db"));
+        assert!(!is_valid_backup_name("abcdefgh-ijklmn.sqlite3"));
+        assert!(!is_valid_backup_name(""));
+        assert!(!is_valid_backup_name("日本語日本語12-143000.sqlite3"));
+    }
 }

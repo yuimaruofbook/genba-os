@@ -3,6 +3,7 @@ import { api, del, errorMessage, get, post, put, qs } from '../api'
 import { cellText, FieldInput, sysCellText } from '../components/fields'
 import { CalendarView, KanbanView } from '../components/BoardViews'
 import { FilterEditor, relativeDateLabel } from '../components/FilterEditor'
+import { AggregateView } from '../components/AggregateView'
 import { Icon } from '../components/icons'
 import { Empty, ErrorBox, Modal, Skeleton, SkeletonRows } from '../components/ui'
 import { isTyping } from '../keys'
@@ -15,6 +16,9 @@ import type { AppDef, Condition, Field, Perms, RecordData, ViewConfig, ViewDef }
 
 const PAGE_SIZES = [20, 50, 100]
 
+// Field types that can be edited inline in the record table
+const EDITABLE_TYPES = ['text', 'textarea', 'number', 'date', 'datetime', 'radio', 'dropdown', 'checkbox', 'user', 'link', 'email', 'phone']
+
 interface Col {
   code: string
   label: string
@@ -25,7 +29,7 @@ interface Col {
 function buildCols(app: AppDef, codes: string[]): Col[] {
   const out: Col[] = []
   for (const c of codes) {
-    const f = app.fields.find((x) => x.code === c && x.type !== 'section')
+    const f = app.fields.find((x) => x.code === c && x.type !== 'section' && x.type !== 'related')
     if (f) out.push({ code: c, label: f.label, field: f, sortable: !['checkbox', 'user', 'file'].includes(f.type) })
     const s = SYSTEM_FIELDS.find((x) => x.code === c)
     if (s) out.push({ code: c, label: s.label, sortable: c !== '$assignee' })
@@ -34,7 +38,7 @@ function buildCols(app: AppDef, codes: string[]): Col[] {
 }
 
 function defaultColumns(app: AppDef): string[] {
-  const cols = app.fields.filter((f) => !['section', 'textarea', 'file', 'table'].includes(f.type)).slice(0, 7).map((f) => f.code)
+  const cols = app.fields.filter((f) => !['section', 'related', 'textarea', 'file', 'table'].includes(f.type)).slice(0, 7).map((f) => f.code)
   if (app.settings.workflow.enabled) cols.push('$status', '$assignee')
   cols.push('$updated_at')
   return cols
@@ -73,11 +77,13 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
   const [size, setSize] = useState(20)
   const [data, setData] = useState<{ records: RecordData[]; total: number; perms: Perms } | null>(null)
   const [selected, setSelected] = useState<Set<number>>(new Set())
-  const [panel, setPanel] = useState<'none' | 'filter' | 'agg' | 'ai'>('none')
+  const [panel, setPanel] = useState<'none' | 'filter' | 'agg' | 'ai'>(query.get('agg') ? 'agg' : 'none')
   const [viewEditor, setViewEditor] = useState<ViewDef | 'new' | null>(null)
   const [bulkOpen, setBulkOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const [selCell, setSelCell] = useState<{ rid: number; code: string } | null>(null)
+  const [editing, setEditing] = useState<{ rid: number; code: string; draft: any; saving: boolean } | null>(null)
 
   const view = views.find((v) => v.id === viewId) ?? null
 
@@ -124,20 +130,64 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
     rememberApp(tid, aid)
   }, [tid, aid])
 
-  // ショートカット: / で検索、N で新規
+  // レコード表のインライン編集: セルを選択して Enter/F2、またはダブルクリックで開始
+  const startEdit = useCallback((rid: number, f: Field) => {
+    const rec = data?.records.find((r) => r.id === rid)
+    if (!rec) return
+    setSelCell({ rid, code: f.code })
+    setEditing({ rid, code: f.code, draft: rec.values[f.code], saving: false })
+  }, [data])
+
+  // 単一フィールドのみ optimistic lock 付きで更新。成功したらサーバーのレコードで行を差し替え（成功トーストなし）、
+  // 失敗したら toast を出してエディタを閉じ、元値の表示に戻す
+  const savingRef = useRef(false)
+  const saveCell = useCallback(async () => {
+    const ed = editing
+    // Enter と blur が続けて来ても1回だけ送る（2回目は revision が古く 409 になるため）
+    if (!ed || ed.saving || savingRef.current) return
+    const rec = data?.records.find((r) => r.id === ed.rid)
+    if (!rec) {
+      setEditing(null)
+      return
+    }
+    if (JSON.stringify(ed.draft ?? null) === JSON.stringify(rec.values[ed.code] ?? null)) {
+      setEditing(null)
+      return
+    }
+    setEditing({ ...ed, saving: true })
+    savingRef.current = true
+    try {
+      const d = await put(`/t/${tid}/apps/${aid}/records/${ed.rid}`, { values: { [ed.code]: ed.draft }, revision: rec.revision })
+      setData((prev) => (prev ? { ...prev, records: prev.records.map((r) => (r.id === ed.rid ? d.record : r)) } : prev))
+    } catch (e) {
+      toast.error(errorMessage(e))
+    } finally {
+      savingRef.current = false
+    }
+    // 成功・失敗にかかわらず閉じる。別のセルの編集中なら閉じない
+    setEditing((cur) => (cur && cur.rid === ed.rid && cur.code === ed.code ? null : cur))
+  }, [editing, data, tid, aid])
+
+  // ショートカット: / で検索、N で新規、Enter/F2 で選択中セルの編集
   useEffect(() => {
     const on = (e: KeyboardEvent) => {
-      if (isTyping(e) || e.ctrlKey || e.metaKey || e.altKey) return
+      if (isTyping(e) || editing || e.ctrlKey || e.metaKey || e.altKey) return
       if (e.key === '/') {
         e.preventDefault()
         searchRef.current?.focus()
       } else if (e.key.toLowerCase() === 'n' && (data?.perms ?? app?.perms)?.add) {
         navigate(`/t/${tid}/apps/${aid}/records/new`)
+      } else if ((e.key === 'Enter' || e.key === 'F2') && selCell) {
+        const f = app?.fields.find((x) => x.code === selCell.code)
+        if (f && (data?.perms ?? app?.perms)?.edit && EDITABLE_TYPES.includes(f.type) && !app?.field_perms?.readonly.includes(f.code)) {
+          e.preventDefault()
+          startEdit(selCell.rid, f)
+        }
       }
     }
     window.addEventListener('keydown', on)
     return () => window.removeEventListener('keydown', on)
-  }, [tid, aid, data, app])
+  }, [tid, aid, data, app, editing, selCell, startEdit])
 
   if (error && !app) return <ErrorBox error={error} />
   if (!app) return <SkeletonPage />
@@ -154,6 +204,10 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
   }
 
   const exportUrl = `/api/t/${tid}/apps/${aid}/export.csv` + qs(listParams)
+  const journalExportUrl = `/api/t/${tid}/apps/${aid}/export.csv` + qs({ ...listParams, format: 'journal' })
+  const freeeExportUrl = `/api/t/${tid}/apps/${aid}/export.csv` + qs({ ...listParams, format: 'freee' })
+  const isJournalLedger = app.fields.some((f) => f.code === 'debit_lines' && f.type === 'table')
+    && app.fields.some((f) => f.code === 'credit_lines' && f.type === 'table')
 
   const onImport = async (file: File | undefined) => {
     if (!file) return
@@ -262,6 +316,16 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
         <a className="btn small ghost" href={exportUrl} title="表示中の条件で CSV を出力">
           <Icon name="download" size={15} /> CSV出力
         </a>
+        {isJournalLedger && (
+          <a className="btn small ghost" href={journalExportUrl} title="計上済みの仕訳を、借方・貸方明細に展開した汎用CSVで出力">
+            <Icon name="download" size={15} /> 会計ソフト用CSV
+          </a>
+        )}
+        {isJournalLedger && (
+          <a className="btn small ghost" href={freeeExportUrl} title="計上済み仕訳をfreeeの仕訳インポート形式で出力します。freee側で科目・税区分の一致と税額の自動計算設定を確認してください">
+            <Icon name="download" size={15} /> freee用CSV
+          </a>
+        )}
         {(perms.add || perms.edit) && (
           <label className="btn small ghost" title="CSV を取り込み（Excel の Shift_JIS にも対応）">
             <Icon name="upload" size={15} /> CSV取込
@@ -342,7 +406,17 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
           </div>
         </div>
       )}
-      {panel === 'agg' && <Aggregate app={app} params={listParams} />}
+      {panel === 'agg' && (
+        <AggregateView
+          app={app}
+          params={listParams}
+          initial={query}
+          onDrill={(conds) => {
+            const merged = [...filters, ...conds]
+            navigate(`/t/${tid}/apps/${aid}` + qs({ filters: merged, view: viewId ?? undefined, q: q || undefined }))
+          }}
+        />
+      )}
 
       <ErrorBox error={error} />
 
@@ -373,7 +447,7 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
       ) : view?.kind === 'card' ? (
         <div className="card-grid">
           {records.map((r) => {
-            const cf = buildCols(app, view.config.card_fields?.length ? view.config.card_fields : app.fields.filter((f) => f.type !== 'section').slice(1, 5).map((f) => f.code))
+            const cf = buildCols(app, view.config.card_fields?.length ? view.config.card_fields : app.fields.filter((f) => f.type !== 'section' && f.type !== 'related').slice(1, 5).map((f) => f.code))
             return (
               <a key={r.id} className="record-card" href={`#/t/${tid}/apps/${aid}/records/${r.id}`}>
                 <div className="record-card-title">
@@ -429,11 +503,40 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
                     />
                   </td>
                   <td className="muted">{r.id}</td>
-                  {cols.map((c) => (
-                    <td key={c.code} className={c.field && (c.field.type === 'number' || c.field.type === 'calc') ? 'num' : ''}>
-                      {c.code === '$status' && r.status ? <span className={statusTone(app.settings.workflow.statuses, r.status)}>{r.status}</span> : cell(c, r)}
-                    </td>
-                  ))}
+                  {cols.map((c) => {
+                    const f = c.field
+                    const editable = !!f && perms.edit && EDITABLE_TYPES.includes(f.type) && !app.field_perms?.readonly.includes(f.code)
+                    const isEd = editing?.rid === r.id && editing?.code === c.code
+                    const isSel = selCell?.rid === r.id && selCell?.code === c.code
+                    return (
+                      <td
+                        key={c.code}
+                        className={[
+                          f && (f.type === 'number' || f.type === 'calc') ? 'num' : '',
+                          isEd ? 'cell-editing' : editable && isSel ? 'cell-selected' : '',
+                          isEd && editing?.saving ? 'saving' : '',
+                        ].filter(Boolean).join(' ')}
+                        title={editable ? 'ダブルクリックで編集' : undefined}
+                        onClick={editable ? (e) => { e.stopPropagation(); setSelCell({ rid: r.id, code: c.code }) } : undefined}
+                        onDoubleClick={editable && f ? (e) => { e.stopPropagation(); startEdit(r.id, f) } : undefined}
+                      >
+                        {isEd && editing && f ? (
+                          <CellEditor
+                            field={f}
+                            appId={aid}
+                            draft={editing.draft}
+                            onDraft={(v) => setEditing((ed) => (ed ? { ...ed, draft: v } : ed))}
+                            onSave={saveCell}
+                            onCancel={() => setEditing(null)}
+                          />
+                        ) : c.code === '$status' && r.status ? (
+                          <span className={statusTone(app.settings.workflow.statuses, r.status)}>{r.status}</span>
+                        ) : (
+                          cell(c, r)
+                        )}
+                      </td>
+                    )
+                  })}
                 </tr>
               ))}
             </tbody>
@@ -446,11 +549,13 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
           <span className="muted">
             {data.total.toLocaleString()}件中 {page * size + 1}〜{Math.min(data.total, (page + 1) * size)}件
           </span>
-          <button className="btn small ghost" disabled={page === 0} onClick={() => setPage(page - 1)}>‹ 前へ</button>
-          <span>
+          <button className="btn small ghost" disabled={page === 0} onClick={() => setPage(0)} aria-label="最初のページへ">«</button>
+          <button className="btn small ghost" disabled={page === 0} onClick={() => setPage(page - 1)} aria-label="前のページ">‹ 前へ</button>
+          <span aria-live="polite">
             {page + 1} / {pages}
           </span>
-          <button className="btn small ghost" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>次へ ›</button>
+          <button className="btn small ghost" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)} aria-label="次のページ">次へ ›</button>
+          <button className="btn small ghost" disabled={page + 1 >= pages} onClick={() => setPage(pages - 1)} aria-label="最後のページへ">»</button>
           <select value={size} onChange={(e) => { setSize(Number(e.target.value)); setPage(0) }} aria-label="表示件数">
             {PAGE_SIZES.map((s) => (
               <option key={s} value={s}>{s}件</option>
@@ -488,6 +593,46 @@ export function RecordList({ aid, query }: { aid: number; query: URLSearchParams
   )
 }
 
+/** レコード表のセル編集ラッパ: Enter（textarea は Ctrl+Enter）と blur で保存、Esc で取り消し */
+function CellEditor({ field, appId, draft, onDraft, onSave, onCancel }: {
+  field: Field
+  appId: number
+  draft: any
+  onDraft: (v: any) => void
+  onSave: () => void
+  onCancel: () => void
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  // 編集開始時に最初の入力欄へフォーカス（見つからなければラッパ自身）
+  useEffect(() => {
+    const el = ref.current?.querySelector<HTMLElement>('input, select, textarea, button')
+    ;(el ?? ref.current)?.focus()
+  }, [])
+  return (
+    <div
+      ref={ref}
+      tabIndex={-1}
+      className="cell-editor"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          onCancel()
+        } else if (e.key === 'Enter' && (field.type !== 'textarea' || e.ctrlKey)) {
+          e.preventDefault()
+          onSave()
+        }
+      }}
+      onBlur={(e) => {
+        // 編集欄の中での移動（チェックボックス間・ユーザー選択のボタンなど）では保存しない
+        if (e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget)) return
+        onSave()
+      }}
+    >
+      <FieldInput field={field} value={draft} onChange={onDraft} appId={appId} />
+    </div>
+  )
+}
+
 function ViewEditor({ app, view, initialFilters, onClose, onSaved }: { app: AppDef; view: ViewDef | null; initialFilters: Condition[]; onClose: () => void; onSaved: (id: number | null) => void }) {
   const { tid } = useTenant()
   const [name, setName] = useState(view?.name ?? '')
@@ -496,7 +641,7 @@ function ViewEditor({ app, view, initialFilters, onClose, onSaved }: { app: AppD
   const [cfg, setCfg] = useState<ViewConfig>(view?.config ?? { columns: defaultColumns(app), filters: initialFilters, sort: null, card_fields: [] })
   const [error, setError] = useState<string | null>(null)
   const all = [
-    ...app.fields.filter((f) => f.type !== 'section').map((f) => ({ code: f.code, label: f.label })),
+    ...app.fields.filter((f) => f.type !== 'section' && f.type !== 'related').map((f) => ({ code: f.code, label: f.label })),
     ...SYSTEM_FIELDS.filter((s) => app.settings.workflow.enabled || (s.code !== '$status' && s.code !== '$assignee')).map((s) => ({ code: s.code, label: s.label })),
   ]
   const key = kind === 'list' ? 'columns' : 'card_fields'
@@ -644,7 +789,7 @@ function ViewEditor({ app, view, initialFilters, onClose, onSaved }: { app: AppD
 
 function BulkEdit({ app, ids, onClose, onDone }: { app: AppDef; ids: number[]; onClose: () => void; onDone: (n: number) => void }) {
   const { tid } = useTenant()
-  const editable = app.fields.filter((f) => !['section', 'calc', 'file', 'lookup', 'table'].includes(f.type))
+  const editable = app.fields.filter((f) => !['section', 'related', 'calc', 'file', 'lookup', 'table'].includes(f.type))
   const [code, setCode] = useState(editable[0]?.code ?? '')
   const [value, setValue] = useState<any>('')
   const [error, setError] = useState<string | null>(null)
@@ -687,89 +832,6 @@ function BulkEdit({ app, ids, onClose, onDone }: { app: AppDef; ids: number[]; o
         )}
       </div>
     </Modal>
-  )
-}
-
-function Aggregate({ app, params }: { app: AppDef; params: Record<string, unknown> }) {
-  const { tid, userName } = useTenant()
-  const groupable = [
-    ...app.fields.filter((f) => ['dropdown', 'radio', 'checkbox', 'user', 'date', 'datetime', 'text', 'lookup'].includes(f.type)).map((f) => ({ code: f.code, label: f.label, type: f.type })),
-    ...(app.settings.workflow.enabled ? [{ code: '$status', label: 'ステータス', type: 'status' }] : []),
-    { code: '$created_by', label: '作成者', type: 'user' },
-    { code: '$created_at', label: '作成日時', type: 'date' },
-  ]
-  const nums = app.fields.filter((f) => f.type === 'number' || f.type === 'calc')
-  const [by, setBy] = useState(groupable[0]?.code ?? '$created_at')
-  const [sum, setSum] = useState('')
-  const [unit, setUnit] = useState('month')
-  const [rows, setRows] = useState<{ key: unknown; count: number; sum: number | null }[] | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const g = groupable.find((x) => x.code === by)
-  const isDate = g?.type === 'date' || g?.type === 'datetime'
-
-  useEffect(() => {
-    get(`/t/${tid}/apps/${app.id}/aggregate` + qs({ ...params, sort: undefined, order: undefined, group_by: by, sum, unit: isDate ? unit : undefined }))
-      .then((r) => {
-        setRows(r.groups)
-        setError(null)
-      })
-      .catch((e) => setError(errorMessage(e)))
-  }, [tid, app.id, params, by, sum, unit, isDate])
-
-  const metric = (r: { count: number; sum: number | null }) => (sum ? r.sum ?? 0 : r.count)
-  const max = Math.max(1, ...(rows ?? []).map(metric))
-  const label = (k: unknown) => {
-    if (k === null || k === '') return '（未入力）'
-    if (g?.type === 'user') return userName(String(k))
-    return String(k)
-  }
-  return (
-    <div className="panel">
-      <div className="row wrap">
-        <label>
-          分類
-          <select value={by} onChange={(e) => setBy(e.target.value)}>
-            {groupable.map((x) => (
-              <option key={x.code} value={x.code}>{x.label}</option>
-            ))}
-          </select>
-        </label>
-        {isDate && (
-          <label>
-            単位
-            <select value={unit} onChange={(e) => setUnit(e.target.value)}>
-              <option value="day">日</option>
-              <option value="month">月</option>
-              <option value="year">年</option>
-            </select>
-          </label>
-        )}
-        <label>
-          集計値
-          <select value={sum} onChange={(e) => setSum(e.target.value)}>
-            <option value="">件数</option>
-            {nums.map((f) => (
-              <option key={f.code} value={f.code}>{f.label} の合計</option>
-            ))}
-          </select>
-        </label>
-      </div>
-      <ErrorBox error={error} />
-      {rows && rows.length === 0 && <p className="muted">データがありません</p>}
-      {rows && rows.length > 0 && (
-        <div className="bars">
-          {rows.map((r, i) => (
-            <div key={i} className="bar-row">
-              <span className="bar-label" title={label(r.key)}>{label(r.key)}</span>
-              <span className="bar-track">
-                <span className="bar" style={{ width: `${(metric(r) / max) * 100}%` }} />
-              </span>
-              <span className="bar-value">{metric(r).toLocaleString()}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
   )
 }
 

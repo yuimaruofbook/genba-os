@@ -1,12 +1,46 @@
 export type FieldType =
   | 'text' | 'textarea' | 'number' | 'date' | 'datetime'
   | 'radio' | 'checkbox' | 'dropdown' | 'user' | 'file'
-  | 'lookup' | 'calc' | 'section' | 'table'
+  | 'lookup' | 'calc' | 'section' | 'table' | 'related'
+  | 'link' | 'email' | 'phone' | 'autonumber'
+
+/** 項目単位の権限（上から順に最初に当てはまった行を使う） */
+export interface FieldAccess {
+  type: 'everyone' | 'group' | 'user'
+  id?: string | null
+  level: 'edit' | 'view' | 'none'
+}
+
+/** 表示条件 */
+export interface ShowIf {
+  field: string
+  op: string
+  value?: unknown
+}
+
+export interface FieldPerms {
+  hidden: string[]
+  readonly: string[]
+}
 
 export interface LookupCfg {
   app_id: number
   key_field: string
   copies: { from: string; to: string }[]
+}
+
+export interface RelatedCfg {
+  /** 参照先のアプリID */
+  app_id: number
+  /** このアプリ側のフィールドコード */
+  this_field: string
+  /** 参照先アプリ側のフィールドコード */
+  match_field: string
+  /** 一覧に表示するフィールドコード */
+  show_fields: string[]
+  sort?: string
+  order?: string
+  limit?: number
 }
 
 export interface Field {
@@ -19,10 +53,15 @@ export interface Field {
   default?: unknown
   expression?: string
   lookup?: LookupCfg
+  related?: RelatedCfg
   width?: 'full' | 'half'
   help?: string
   decimals?: number
   unit?: string
+  access?: FieldAccess[]
+  show_if?: ShowIf
+  prefix?: string
+  digits?: number
   /** テーブル（明細）の列 */
   fields?: Field[]
 }
@@ -102,6 +141,7 @@ export interface AppDef {
   updated_at: string
   revision: number
   perms: Perms
+  field_perms?: FieldPerms
 }
 
 export interface AppSummary {
@@ -134,6 +174,7 @@ export interface RecordDetail {
   record: RecordData
   actions: { id: string; name: string; to: string; comment?: 'required' | 'optional' | null }[]
   perms: Perms
+  field_perms?: FieldPerms
 }
 
 export interface Member {
@@ -174,10 +215,10 @@ export interface TenantRef {
 }
 
 export interface Me {
-  user: { id: string; email: string; name: string; created_at: string }
+  user: { id: string; email: string; name: string; created_at: string; totp_enabled?: boolean; has_password?: boolean }
   tenants: TenantRef[]
   csrf?: string
-  /** none: ログインなし（ローカル利用） / password: メール＋パスワード */
+  /** password: メール＋パスワード（既定） / none: ログインなし（ローカル利用） */
   auth_mode?: 'none' | 'password'
 }
 
@@ -209,6 +250,8 @@ export interface Step {
   retries?: number
   retry_delay?: number
   when?: Condition[]
+  /** 一時的に無効化（設定は残して実行時に飛ばす） */
+  disabled?: boolean
 }
 
 export interface Automation {
@@ -259,4 +302,74 @@ export interface RunLog {
   duration_ms: number | null
   error: string | null
   steps?: StepLog[]
+}
+
+// ============================================================ 外部連携
+
+export interface ConnectorField {
+  key: string
+  label: string
+  secret: boolean
+  required: boolean
+  /** text | url | host | lines */
+  kind: string
+  placeholder: string
+  help: string
+}
+
+export interface ConnectorParam {
+  key: string
+  label: string
+  required: boolean
+  /** text | textarea | json | select | date | date_unix */
+  type: string
+  placeholder?: string
+  default?: string
+  options?: string[]
+}
+
+export interface ConnectorDef {
+  id: string
+  name: string
+  category: string
+  kind: 'api' | 'mcp'
+  transport?: 'http' | 'stdio'
+  icon: string
+  desc: string
+  pricing: string
+  docs: string
+  setup?: string
+  fields: ConnectorField[]
+  actions?: { id: string; label: string; params: ConnectorParam[]; readonly?: boolean }[]
+}
+
+export interface ConnectionOp {
+  id: string
+  label: string
+  desc?: string
+  /** API コネクタの操作 */
+  params?: ConnectorParam[]
+  /** MCP ツールの入力スキーマ */
+  input_schema?: any
+  readonly: boolean
+}
+
+export interface Connection {
+  id: number
+  name: string
+  connector: string
+  connector_name: string
+  kind: 'api' | 'mcp'
+  transport: 'http' | 'stdio' | null
+  icon: string
+  config: Record<string, string>
+  secrets_set: string[]
+  allow_agents: boolean
+  operations: ConnectionOp[]
+  last_test_at: string | null
+  last_test_ok: boolean | null
+  last_error: string | null
+  created_by: string
+  created_at: string
+  updated_at: string
 }

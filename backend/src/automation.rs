@@ -5,13 +5,14 @@
 //!
 //! * トリガー: レコード作成 / 更新（特定項目の変更）/ ステータス変更 / 削除 / スケジュール / 手動ボタン / 受信 Webhook
 //! * 条件: レコードの値に対する条件（すべて満たすときだけ実行）
-//! * ステップ: 絞り込み / レコード更新 / レコード作成 / コメント / 通知 / HTTP リクエスト / AI / プロセスのアクション / 件数集計
+//! * ステップ: 絞り込み / レコード更新 / レコード作成 / コメント / 通知 / HTTP リクエスト / AI / プロセスのアクション / 件数集計 /
+//!   外部サービス連携（登録済みのコネクション: Chatwork・LINE・kintone・外部 MCP サーバーなど）
 //! * テンプレート: `{{record.amount}}` `{{trigger.body.name}}` `{{steps.2.text}}` `{{now}}` `{{today}}`
 //!
 //! レコードのイベントは業務データと同じトランザクションでアウトボックスに積み、ワーカーが実行する。
 //! 自動化は「作成した人」の権限で動く。自動化による変更からは自動化を起動しない（無限ループ防止）。
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::{
     body::Bytes,
@@ -37,7 +38,7 @@ use crate::{
 
 pub const TRIGGERS: &[&str] = &["record.created", "record.updated", "record.status", "record.deleted", "schedule", "manual", "webhook"];
 pub const STEP_TYPES: &[&str] =
-    &["filter", "update_record", "create_record", "add_comment", "notify", "http_request", "ai", "run_action", "count_records"];
+    &["filter", "update_record", "create_record", "add_comment", "notify", "http_request", "ai", "run_action", "count_records", "connector"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Trigger {
@@ -83,6 +84,13 @@ pub struct Step {
     /// このステップを実行する条件（n8n の IF。満たさなければこのステップだけ飛ばす）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub when: Vec<Condition>,
+    /// 一時的に無効化（設定は残したまま実行時に飛ばす）
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -191,6 +199,9 @@ fn validate(name: &str, trigger: &Trigger, conditions: &[Condition], steps: &[St
     if steps.is_empty() || steps.len() > 30 {
         return Err("ステップを1〜30個設定してください".into());
     }
+    if steps.iter().all(|s| s.disabled) {
+        return Err("有効なステップが1つもありません".into());
+    }
     let record_less = matches!(trigger.kind.as_str(), "schedule" | "webhook" | "record.deleted");
     for (i, s) in steps.iter().enumerate() {
         let n = i + 1;
@@ -212,6 +223,9 @@ fn validate(name: &str, trigger: &Trigger, conditions: &[Condition], steps: &[St
         let needs_record = matches!(s.kind.as_str(), "update_record" | "add_comment" | "run_action" | "filter");
         if needs_record && record_less {
             return Err(format!("ステップ{n}: このトリガーには対象レコードが無いため「{}」は使えません", step_label(&s.kind)));
+        }
+        if s.disabled {
+            continue; // 無効化中のステップは設定途中でも保存できる
         }
         match s.kind.as_str() {
             "update_record" => {
@@ -259,6 +273,14 @@ fn validate(name: &str, trigger: &Trigger, conditions: &[Condition], steps: &[St
                     }
                 }
             }
+            "connector" => {
+                if cfg["connection_id"].as_i64().is_none() {
+                    return Err(format!("ステップ{n}: 連携先を選んでください"));
+                }
+                if cfg["op"].as_str().map(str::trim).unwrap_or("").is_empty() {
+                    return Err(format!("ステップ{n}: 実行する操作を選んでください"));
+                }
+            }
             "run_action" => {
                 let id = cfg["action_id"].as_str().unwrap_or("");
                 if !app.settings.workflow.actions.iter().any(|a| a.id == id) {
@@ -282,6 +304,7 @@ pub fn step_label(kind: &str) -> &'static str {
         "ai" => "AI に依頼",
         "run_action" => "プロセスを進める",
         "count_records" => "件数を数える",
+        "connector" => "外部サービス連携",
         _ => "ステップ",
     }
 }
@@ -534,6 +557,11 @@ async fn run_inner(st: &AppState, tid: &str, auto: &Auto, record_id: Option<i64>
 
     for (i, step) in auto.steps.iter().enumerate() {
         let name = if step.name.is_empty() { step_label(&step.kind).to_string() } else { step.name.clone() };
+        if step.disabled {
+            log.push(json!({"index": i + 1, "type": step.kind, "name": name, "status": "skipped", "error": "無効化中のため、このステップを飛ばしました", "ms": 0}));
+            cx["steps"].as_array_mut().unwrap().push(Value::Null);
+            continue;
+        }
         // ステップごとの実行条件（満たさなければこのステップだけ飛ばす）
         if !step.when.is_empty() {
             let rec = &cx["record"];
@@ -703,7 +731,10 @@ async fn run_step(st: &AppState, ctx: &TenantCtx, app: &AppRow, step: &Step, cx:
         }
         "http_request" => {
             // シークレット（n8n の Credentials）は HTTP ステップの中だけで {{secrets.名前}} として使える
-            let secrets = load_secrets(&ctx.db, &ctx.tid).await.unwrap_or_default();
+            let secrets = match load_secrets(&ctx.db, &ctx.tid).await {
+                Ok(s) => s,
+                Err(e) => return StepOut::Err(err(e)),
+            };
             let mut cx2 = cx.clone();
             cx2["secrets"] = Value::Object(secrets.clone());
             let url = value_text(&render(&cfg["url"], &cx2));
@@ -747,6 +778,8 @@ async fn run_step(st: &AppState, ctx: &TenantCtx, app: &AppRow, step: &Step, cx:
                     cx["record"] = flat_record(&d.0["record"]);
                     StepOut::Ok(json!({"status": d.0["record"]["status"]}))
                 }
+                // 別の自動化や人がすでにステータスを進めていた（同時に動いた）ときは失敗にしない
+                Err(AppError::Conflict(m)) => StepOut::Skip(format!("すでにステータスが変わっていたため、ここで終了しました（{m}）")),
                 Err(e) => StepOut::Err(err(e)),
             }
         }
@@ -757,6 +790,17 @@ async fn run_step(st: &AppState, ctx: &TenantCtx, app: &AppRow, step: &Step, cx:
             match records::list(ctx.dup(), Path((tid, target)), Query(p)).await {
                 Ok(d) => StepOut::Ok(json!({"count": d.0["total"]})),
                 Err(e) => StepOut::Err(err(e)),
+            }
+        }
+        "connector" => {
+            let Some(cid) = cfg["connection_id"].as_i64() else { return StepOut::Err("連携先が選ばれていません".into()) };
+            let op = cfg["op"].as_str().unwrap_or("");
+            let args = render(&cfg["args"], cx);
+            match crate::integrations::invoke(st, &ctx.db, &ctx.tid, cid, op, &args).await {
+                // 「休日なら終了」など、連携先の結果で自動化を止める
+                Ok(v) if v["_stop"].is_string() => StepOut::Skip(v["_stop"].as_str().unwrap_or("").to_string()),
+                Ok(v) => StepOut::Ok(v),
+                Err(e) => StepOut::Err(e),
             }
         }
         _ => StepOut::Err("未対応のステップです".into()),
@@ -819,6 +863,7 @@ async fn sync_registry(st: &AppState, tid: &str, auto: Option<&Auto>, id: i64) -
 /// スケジュール実行のループ（20秒ごとに期限の来たものを実行）
 pub fn spawn_scheduler(st: AppState) {
     tokio::spawn(async move {
+        let mut maintenance_day = String::new();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
         loop {
             tick.tick().await;
@@ -851,6 +896,16 @@ pub fn spawn_scheduler(st: AppState) {
                     });
                 }
             }
+            // 日次メンテナンス（全テナントの自動バックアップ＋監査ログの保持期限削除）をローカル03時台に1回だけ実行
+            let local = Local::now();
+            let today = local.format("%Y-%m-%d").to_string();
+            if local.format("%H").to_string() == "03" && maintenance_day != today {
+                maintenance_day = today;
+                let st3 = st.clone();
+                tokio::spawn(async move {
+                    crate::admin::run_daily_maintenance(st3).await;
+                });
+            }
         }
     });
 }
@@ -860,6 +915,7 @@ pub async fn receive_hook(State(st): State<AppState>, Path(token): Path<String>,
     if token.len() != 64 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(AppError::NotFound);
     }
+    st.rate.check(&format!("hook:{}", sha256_hex(&token)), 120, Duration::from_secs(60))?;
     let hash = sha256_hex(&token);
     let found: Option<(String, i64)> = st
         .store
@@ -1234,7 +1290,7 @@ pub async fn load_secrets(db: &crate::db::Db, tid: &str) -> AppResult<Map<String
         let mut m = Map::new();
         for r in rows {
             let (k, v) = r?;
-            m.insert(k, Value::String(v));
+            m.insert(k, Value::String(crate::secrets::decrypt_str(&v)?));
         }
         Ok(m)
     })
@@ -1272,14 +1328,15 @@ pub async fn secrets_list(ctx: TenantCtx) -> AppResult<Json<Value>> {
         .db
         .read(move |c| {
             let mut s = c.prepare("SELECT name, value, updated_at, updated_by FROM secrets WHERE tenant_id = ?1 ORDER BY name")?;
-            let rows = s
-                .query_map([&tid], |r| {
-                    let v: String = r.get(1)?;
-                    let tail: String = v.chars().rev().take(if v.chars().count() > 8 { 3 } else { 0 }).collect::<Vec<_>>().into_iter().rev().collect();
-                    Ok(json!({"name": r.get::<_, String>(0)?, "preview": format!("****{tail}"), "updated_at": r.get::<_, String>(2)?, "updated_by": r.get::<_, String>(3)?}))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
+            let rows: Vec<(String, String, String, String)> =
+                s.query_map([&tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::new();
+            for (name, raw, updated_at, updated_by) in rows {
+                let v = crate::secrets::decrypt_str(&raw)?;
+                let tail: String = v.chars().rev().take(if v.chars().count() > 8 { 3 } else { 0 }).collect::<Vec<_>>().into_iter().rev().collect();
+                out.push(json!({"name": name, "preview": format!("****{tail}"), "updated_at": updated_at, "updated_by": updated_by}));
+            }
+            Ok(out)
         })
         .await?;
     Ok(Json(json!({"secrets": v})))
@@ -1299,12 +1356,13 @@ pub async fn secrets_put(ctx: TenantCtx, Path((_, name)): Path<(String, String)>
         return Err(bad("値が空か、長すぎます"));
     }
     let (tid, uid) = (ctx.tid.clone(), ctx.user.id.clone());
+    let enc_value = crate::secrets::encrypt_str(&r.value)?;
     ctx.db
         .call(move |c| {
             c.execute(
                 "INSERT INTO secrets (tenant_id, name, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(tenant_id, name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
-                params![tid, name, r.value, now(), uid],
+                params![tid, name, enc_value, now(), uid],
             )?;
             crate::db::audit(c, &tid, &uid, "secret.put", &name, json!({}))?;
             Ok(())

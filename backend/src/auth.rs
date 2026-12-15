@@ -35,6 +35,11 @@ pub async fn hash_password(pw: String) -> AppResult<String> {
     .map_err(|e| AppError::Internal(e.to_string()))?
 }
 
+/// SSO専用ユーザー（パスワード未設定）は使えないハッシュ（'!' / 空）が入っている
+pub fn password_hash_unusable(hash: &str) -> bool {
+    hash.is_empty() || hash == "!"
+}
+
 pub async fn verify_password(pw: String, hash: String) -> bool {
     tokio::task::spawn_blocking(move || {
         PasswordHash::new(&hash)
@@ -82,7 +87,15 @@ pub struct CurrentUser {
     pub csrf: Option<String>,
     /// APIトークン認証時に限定されるテナント
     pub token_tenant: Option<String>,
+    /// APIトークンのスコープ（"read" / "write"）。セッション認証時は None
+    pub token_scope: Option<String>,
     pub session_hash: Option<String>,
+}
+
+impl CurrentUser {
+    pub fn is_read_only(&self) -> bool {
+        self.token_scope.as_deref() == Some("read")
+    }
 }
 
 impl FromRequestParts<AppState> for CurrentUser {
@@ -99,7 +112,7 @@ impl FromRequestParts<AppState> for CurrentUser {
                 .call(move |c| {
                     let row = c
                         .query_row(
-                            "SELECT u.id, u.email, u.name, t.tenant_id, t.id FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?1",
+                            "SELECT u.id, u.email, u.name, t.tenant_id, t.id, t.expires_at, COALESCE(t.scope, 'write') FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?1",
                             [&hash],
                             |r| {
                                 Ok((
@@ -108,18 +121,31 @@ impl FromRequestParts<AppState> for CurrentUser {
                                     r.get::<_, String>(2)?,
                                     r.get::<_, String>(3)?,
                                     r.get::<_, String>(4)?,
+                                    r.get::<_, Option<String>>(5)?,
+                                    r.get::<_, String>(6)?,
                                 ))
                             },
                         )
                         .optional()?;
+                    if let Some((_, _, _, _, _, expires, _)) = &row {
+                        if let Some(e) = expires {
+                            if e < &now() {
+                                return Ok(None);
+                            }
+                        }
+                    }
                     if let Some(r) = &row {
                         c.execute("UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2", rusqlite::params![now(), r.4])?;
                     }
-                    Ok(row)
+                    Ok(row.map(|r| (r.0, r.1, r.2, r.3, r.4, r.6)))
                 })
                 .await?;
-            let (id, email, name, tenant, _) = found.ok_or(AppError::Unauthorized)?;
-            return Ok(CurrentUser { id, email, name, csrf: None, token_tenant: Some(tenant), session_hash: None });
+            let (id, email, name, tenant, _, scope) = found.ok_or(AppError::Unauthorized)?;
+            // 読み取り専用トークンは GET / HEAD のみ（MCP は POST だが mcp.rs 側でツールごとに判定する）
+            if scope == "read" && !matches!(parts.method, Method::GET | Method::HEAD) {
+                return Err(AppError::Forbidden("読み取り専用トークンでは読み取りしかできません".into()));
+            }
+            return Ok(CurrentUser { id, email, name, csrf: None, token_tenant: Some(tenant), token_scope: Some(scope), session_hash: None });
         }
 
         // 2) セッションCookie
@@ -131,7 +157,7 @@ impl FromRequestParts<AppState> for CurrentUser {
             .control
             .read(move |c| {
                 Ok(c.query_row(
-                    "SELECT u.id, u.email, u.name, s.csrf, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?1",
+                    "SELECT u.id, u.email, u.name, s.csrf, s.expires_at, s.last_seen_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?1",
                     [&h2],
                     |r| {
                         Ok((
@@ -140,13 +166,14 @@ impl FromRequestParts<AppState> for CurrentUser {
                             r.get::<_, String>(2)?,
                             r.get::<_, String>(3)?,
                             r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
                         ))
                     },
                 )
                 .optional()?)
             })
             .await?;
-        let (id, email, name, csrf, expires) = found.ok_or(AppError::Unauthorized)?;
+        let (id, email, name, csrf, expires, last_seen) = found.ok_or(AppError::Unauthorized)?;
         if expires < now() {
             return Err(AppError::Unauthorized);
         }
@@ -157,7 +184,14 @@ impl FromRequestParts<AppState> for CurrentUser {
                 return Err(AppError::Forbidden("CSRFトークンが不正です。ページを再読み込みしてください".into()));
             }
         }
-        Ok(CurrentUser { id, email, name, csrf: Some(csrf), token_tenant: None, session_hash: Some(hash) })
+        // last_seen_at は1分に1回まで更新する（書き込みを抑える）
+        let stale_before = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        if last_seen.as_deref().map(|l| l < stale_before.as_str()).unwrap_or(true) {
+            let h3 = hash.clone();
+            let n = now();
+            let _ = st.store.control.call(move |c| Ok(c.execute("UPDATE sessions SET last_seen_at = ?1 WHERE token_hash = ?2", rusqlite::params![n, h3])?)).await;
+        }
+        Ok(CurrentUser { id, email, name, csrf: Some(csrf), token_tenant: None, token_scope: None, session_hash: Some(hash) })
     }
 }
 
@@ -195,6 +229,13 @@ impl TenantCtx {
         } else {
             Err(AppError::Forbidden("テナント管理者のみ実行できます".into()))
         }
+    }
+    /// APIトークンではなくブラウザセッションでのみ許可する操作用（バックアップ・監査CSVなど）
+    pub fn require_session(&self) -> AppResult<()> {
+        if self.user.token_tenant.is_some() {
+            return Err(AppError::Forbidden("この操作にはログインが必要です".into()));
+        }
+        Ok(())
     }
 }
 
@@ -238,7 +279,7 @@ pub async fn ctx_for_user(st: &AppState, tid: &str, uid: &str, via_automation: O
         })
         .await?
         .ok_or(AppError::Forbidden("実行ユーザーが存在しません".into()))?;
-    let user = CurrentUser { id: uid.to_string(), email, name, csrf: None, token_tenant: Some(tid.to_string()), session_hash: None };
+    let user = CurrentUser { id: uid.to_string(), email, name, csrf: None, token_tenant: Some(tid.to_string()), token_scope: None, session_hash: None };
     let mut ctx = build_tenant_ctx(st, user, tid.to_string(), true).await?;
     ctx.via_automation = via_automation;
     Ok(ctx)

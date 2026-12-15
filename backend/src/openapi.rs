@@ -42,13 +42,34 @@ const EPS: &[Ep] = &[
     Ep("get", "/t/{tid}/secrets", "自動化", "シークレット一覧（値は伏せ字、管理者）", None),
     Ep("put", "/t/{tid}/secrets/{name}", "自動化", "シークレットを保存（value、管理者）", None),
     Ep("delete", "/t/{tid}/secrets/{name}", "自動化", "シークレットを削除（管理者）", None),
+    Ep("get", "/t/{tid}/integrations/catalog", "外部連携", "連携できるサービスの一覧（API コネクタ・MCP サーバー）", None),
+    Ep("get", "/t/{tid}/connections", "外部連携", "登録済みの連携先（認証情報は返さない）", None),
+    Ep("post", "/t/{tid}/connections", "外部連携", "連携先を登録（name, connector, config, secrets, allow_agents。管理者）", None),
+    Ep("put", "/t/{tid}/connections/{id}", "外部連携", "連携先を更新（secrets の空文字は変更なし。管理者）", None),
+    Ep("delete", "/t/{tid}/connections/{id}", "外部連携", "連携先を削除（管理者）", None),
+    Ep("post", "/t/{tid}/connections/{id}/test", "外部連携", "接続テスト（MCP はツール一覧を取得。管理者）", None),
+    Ep("post", "/t/{tid}/connections/{id}/call", "外部連携", "操作を試し実行（op, args。管理者）", None),
     Ep("post", "/hooks/{token}", "自動化", "受信 Webhook（認証不要、トークン付き URL）", None),
     Ep("post", "/t/{tid}/ai/generate-app", "AI", "説明文からアプリ定義を生成", None),
     Ep("post", "/t/{tid}/apps/{aid}/ai/query", "AI", "自然文を絞り込み条件に変換", None),
     Ep("post", "/t/{tid}/ai/chat", "AI", "AI アシスタント（messages。ツールを使って検索・集計・登録・更新）", None),
     Ep("get", "/t/{tid}/ai/logs", "AI", "AI の呼び出しログ（管理者）", None),
+    Ep("post", "/me/totp/setup", "アカウント", "2段階認証セットアップ（secret と otpauth URI を発行）", None),
+    Ep("post", "/me/totp/enable", "アカウント", "2段階認証を有効化（code。リカバリコード8件を一度だけ返す）", None),
+    Ep("post", "/me/totp/disable", "アカウント", "2段階認証を無効化（password, code）", None),
+    Ep("get", "/me/sessions", "アカウント", "セッション一覧（トークン自体は返さない）", None),
+    Ep("delete", "/me/sessions/{id}", "アカウント", "セッションを1件取り消す", None),
+    Ep("post", "/me/sessions/revoke-others", "アカウント", "現在のセッション以外を取り消す", None),
+    Ep("delete", "/me", "アカウント", "アカウントを削除（password。唯一のオーナーの組織がある場合は不可）", None),
+    Ep("delete", "/t/{tid}", "組織", "組織を削除（オーナーのみ。confirm_name と password）", None),
+    Ep("get", "/t/{tid}/tokens", "組織", "API トークン一覧（expires_at を含む）", None),
+    Ep("post", "/t/{tid}/tokens", "組織", "API トークンを発行（expires_in_days: 30/90/365/null）", None),
     Ep("get", "/t/{tid}/members", "組織", "メンバー一覧", None),
     Ep("get", "/t/{tid}/notifications", "組織", "通知一覧", None),
+    Ep("get", "/t/{tid}/audit-logs.csv", "組織", "監査ログ CSV 出力（管理者）", None),
+    Ep("post", "/t/{tid}/admin/backup", "管理", "今すぐバックアップを作成（管理者。添付ファイルは含まない）", None),
+    Ep("get", "/t/{tid}/admin/backups", "管理", "バックアップ一覧（管理者）", None),
+    Ep("get", "/t/{tid}/admin/backups/{name}", "管理", "バックアップをダウンロード（管理者）", None),
     Ep("post", "/mcp", "MCP", "MCP（JSON-RPC 2.0, Streamable HTTP）", None),
 ];
 
@@ -60,7 +81,7 @@ pub fn spec(base_url: &str) -> Value {
             .filter(|s| s.starts_with('{'))
             .map(|s| {
                 let name = s.trim_matches(|c| c == '{' || c == '}');
-                json!({"name": name, "in": "path", "required": true, "schema": {"type": if matches!(name, "tid" | "token") { "string" } else { "integer" }}})
+                json!({"name": name, "in": "path", "required": true, "schema": {"type": if matches!(name, "tid" | "token" | "name") { "string" } else { "integer" }}})
             })
             .collect();
         let mut op = json!({"tags": [tag], "summary": summary, "parameters": params, "responses": {"200": {"description": "OK", "content": {"application/json": {}}}, "4XX": {"$ref": "#/components/responses/Error"}}});
@@ -124,6 +145,8 @@ pub async fn llms_txt(State(st): State<AppState>) -> impl IntoResponse {
 1. list_apps → describe_app で項目コードを確認
 2. search_records で探す / create_record で登録 / update_record で更新
 3. 承認フローは get_record で actions を見て run_process_action
+4. 外部サービス（Chatwork・LINE・Slack・Teams・kintone・Backlog・freee など）は list_connections → call_connection。
+   組織の管理者が「外部連携」で登録し、AI からの利用を許可したものだけが使える（認証情報は AI に渡らない）
 
 ## 自動化（ワークフロー）
 - トリガー: {triggers}

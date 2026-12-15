@@ -10,6 +10,8 @@ import { fmtDateTime, fmtRelative } from '../format'
 import { navigate } from '../router'
 import { useTenant } from '../session'
 import type { AppDef, Automation, Condition, Field, RunLog, Step, Trigger } from '../types'
+import { ConnectorStepConfig } from './Integrations'
+import { EXTRA_BLUEPRINTS } from './blueprints'
 
 // ============================================================ 定義
 
@@ -33,6 +35,7 @@ export const STEPS: { type: string; label: string; icon: string; desc: string; r
   { type: 'ai', label: 'AI に依頼', icon: 'sparkles', desc: '要約・分類・下書き作成。結果を項目に保存も可' },
   { type: 'run_action', label: 'プロセスを進める', icon: 'chevronRight', desc: '承認フローのアクションを実行', record: true },
   { type: 'count_records', label: '件数を数える', icon: 'chart', desc: '条件に合うレコード数を後のステップで使う' },
+  { type: 'connector', label: '外部サービス連携', icon: 'plug', desc: 'Chatwork・LINE・kintone・Backlog・MCP サーバーなど登録済みの連携先を使う' },
 ]
 
 const STATUS_LABEL: Record<string, string> = { success: '成功', failed: '失敗', skipped: '中止', running: '実行中' }
@@ -71,11 +74,169 @@ export function StatusBadge({ status }: { status: string | null | undefined }) {
   return <span className={'run-badge ' + status}>{STATUS_LABEL[status] ?? status}</span>
 }
 
+// ============================================================ 設定チェック・次回実行・要対応度
+
+export interface Issue {
+  level: 'error' | 'warn'
+  text: string
+  /** 該当ステップ（1始まり）。トリガー全体の問題なら undefined */
+  step?: number
+}
+
+const empty = (v: unknown) => v === undefined || v === null || (typeof v === 'string' && !v.trim()) || (typeof v === 'object' && !Object.keys(v as object).length)
+
+/** 保存はできても「このままでは期待どおり動かない」設定を洗い出す（テンプレートの仮の値など） */
+export function automationIssues(a: Pick<Automation, 'trigger' | 'steps'>, aiEnabled: boolean, app?: AppDef | null): Issue[] {
+  const out: Issue[] = []
+  const recordBased = TRIGGERS.find((t) => t.type === a.trigger.type)?.record ?? false
+  if (!a.steps.length) out.push({ level: 'error', text: 'ステップがありません' })
+  else if (a.steps.every((s) => s.disabled)) out.push({ level: 'error', text: 'すべてのステップが無効化されています' })
+  if (a.trigger.type === 'record.status' && app && !app.settings.workflow.enabled) out.push({ level: 'error', text: 'このアプリはプロセス管理が無効なので、ステータス変更では起動しません' })
+  a.steps.forEach((s, i) => {
+    if (s.disabled) return
+    const n = i + 1
+    const c = s.config ?? {}
+    const add = (level: Issue['level'], text: string) => out.push({ level, text: `ステップ${n}: ${text}`, step: n })
+    if (STEPS.find((x) => x.type === s.type)?.record && !recordBased) add('error', 'このトリガーには対象レコードが無いため使えません')
+    switch (s.type) {
+      case 'http_request':
+        if (empty(c.url)) add('error', '送信先 URL が未入力です')
+        else if (/X{4}/.test(String(c.url))) add('error', '送信先 URL がテンプレートの仮の値（XXXX）のままです')
+        break
+      case 'update_record':
+        if (empty(c.values)) add('error', '書き換える項目が未設定です')
+        break
+      case 'create_record':
+        if (empty(c.values)) add('warn', '登録する値が未設定です（空のレコードが作られます）')
+        break
+      case 'add_comment':
+        if (empty(c.body)) add('error', 'コメント本文が未入力です')
+        break
+      case 'notify':
+        if (!c.to?.length) add('error', '通知先が選ばれていません')
+        if (empty(c.title)) add('warn', '件名が未入力です')
+        break
+      case 'ai':
+        if (empty(c.prompt)) add('error', 'AI への依頼文が未入力です')
+        if (!aiEnabled) add('error', 'AI 連携が未設定です（管理 → AI 設定）')
+        break
+      case 'run_action':
+        if (empty(c.action_id)) add('error', '実行するアクションが選ばれていません')
+        break
+      case 'filter':
+        if (!c.conditions?.length) add('warn', '条件が空のため、常に次へ進みます')
+        break
+      case 'connector':
+        if (!c.connection_id) add('error', '連携先が選ばれていません（外部連携で登録した接続を選びます）')
+        else if (empty(c.op)) add('error', '実行する操作が選ばれていません')
+        else {
+          const blank = Object.entries(c.args ?? {}).filter(([, v]) => v === '' || v === null).map(([k]) => k)
+          if (blank.length) add('warn', `空のパラメーターがあります（${blank.join('・')}）。必須のものは入力してください`)
+        }
+        break
+    }
+    // {{steps.N.…}} が自分より後ろ・存在しないステップを指していないか
+    const refs = [...JSON.stringify(c).matchAll(/\{\{\s*steps\.(\d+)\./g)].map((m) => Number(m[1]))
+    const bad = [...new Set(refs.filter((r) => r >= n || r < 1))]
+    if (bad.length) add('warn', `まだ実行されていないステップ（${bad.join('・')}）の結果を参照しています`)
+  })
+  return out
+}
+
+/** スケジュールの次回実行時刻（サーバーのローカル時刻 ≒ この PC の時刻として計算） */
+export function nextRunAt(t: Trigger, lastRunAt: string | null, now = new Date()): Date | null {
+  if (t.type !== 'schedule') return null
+  if (t.at) {
+    const [h, m] = t.at.split(':').map(Number)
+    for (let d = 0; d <= 7; d++) {
+      const c = new Date(now.getFullYear(), now.getMonth(), now.getDate() + d, h, m)
+      const iso = ((c.getDay() + 6) % 7) + 1 // 月=1 … 日=7
+      if (c > now && (!t.days?.length || t.days.includes(iso))) return c
+    }
+    return null
+  }
+  if (t.every_minutes) {
+    const base = lastRunAt ? new Date(lastRunAt).getTime() + t.every_minutes * 60000 : now.getTime()
+    return new Date(Math.max(base, now.getTime()))
+  }
+  return null
+}
+
+export function fmtNextRun(d: Date, now = new Date()) {
+  const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
+  const diff = Math.round((day(d) - day(now)) / 86400000)
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  const mins = Math.round((d.getTime() - now.getTime()) / 60000)
+  if (mins < 60) return mins <= 1 ? 'まもなく' : `${mins}分後（${hm}）`
+  if (diff === 0) return `今日 ${hm}`
+  if (diff === 1) return `明日 ${hm}`
+  return `${d.getMonth() + 1}/${d.getDate()}(${WEEK[(d.getDay() + 6) % 7]}) ${hm}`
+}
+
+type Tone = 'danger' | 'warn' | 'info'
+interface Attention {
+  score: number
+  reasons: { tone: Tone; text: string }[]
+  next: Date | null
+  issues: Issue[]
+}
+
+/** 「今すぐ手を付けるべきか」を点数化する。大きいほど上に並ぶ */
+export function attentionOf(a: Automation, aiEnabled: boolean, now = new Date()): Attention {
+  const issues = automationIssues(a, aiEnabled)
+  const errors = issues.filter((i) => i.level === 'error').length
+  const next = a.enabled ? nextRunAt(a.trigger, a.last_run_at, now) : null
+  const soon = next ? (next.getTime() - now.getTime()) / 60000 : Infinity
+  const reasons: Attention['reasons'] = []
+  let score = 0
+  if (a.last_status === 'failed') {
+    score += 100
+    reasons.push({ tone: 'danger', text: '前回の実行が失敗' })
+  }
+  if (a.failed_24h) {
+    score += 40 + Math.min(a.failed_24h, 50)
+    reasons.push({ tone: 'danger', text: `24時間で失敗 ${a.failed_24h} 件` })
+  }
+  if (errors) {
+    // 有効なのに設定が未完了 → 次の起動で必ず失敗するので最優先
+    score += a.enabled ? 90 + (soon < 60 ? 30 : 0) : 30
+    reasons.push({ tone: a.enabled ? 'danger' : 'warn', text: `設定が未完了（${errors}件）` })
+  } else if (issues.length) {
+    score += 8
+    reasons.push({ tone: 'warn', text: `確認したい設定 ${issues.length} 件` })
+  }
+  if (!a.enabled && a.run_count === 0) {
+    score += 12
+    reasons.push({ tone: 'info', text: '作成後まだ有効にしていません' })
+  }
+  // 次回実行が近いものは、同点なら上に（要対応扱いにはしない）
+  if (soon < 24 * 60) score += (24 * 60 - soon) / (24 * 60)
+  return { score, reasons, next, issues }
+}
+
+/** ステップの並べ替え時に {{steps.N.…}} の番号を付け直す */
+export function reorderSteps(steps: Step[], order: (number | Step)[]): Step[] {
+  const map = new Map<number, number>()
+  order.forEach((o, j) => typeof o === 'number' && !map.has(o + 1) && map.set(o + 1, j + 1))
+  const remap = (v: any): any =>
+    typeof v === 'string'
+      ? v.replace(/(\{\{\s*steps\.)(\d+)(\.)/g, (all, a, n, b) => (map.has(Number(n)) ? `${a}${map.get(Number(n))}${b}` : all))
+      : Array.isArray(v)
+        ? v.map(remap)
+        : v && typeof v === 'object'
+          ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, remap(x)]))
+          : v
+  return order.map((o) => {
+    const s = typeof o === 'number' ? steps[o] : o
+    return { ...s, config: remap(s.config) }
+  })
+}
+
 // ============================================================ テンプレート（ブループリント）
 
-const BP_CATS = ['通知・リマインド', 'データ自動入力', '定期実行', '外部連携', 'AI'] as const
+export const BP_CATS = ['通知・リマインド', '承認・プロセス', 'データ自動入力', '定期実行', '外部連携', 'AI'] as const
 
-interface Blueprint {
+export interface Blueprint {
   key: string
   name: string
   icon: string
@@ -89,7 +250,7 @@ const titleField = (app: AppDef) =>
   app.fields.find((f) => f.code === app.settings.title_field) ?? app.fields.find((f) => f.type === 'text') ?? app.fields[0]
 const textFields = (app: AppDef) => app.fields.filter((f) => ['text', 'textarea', 'dropdown', 'radio'].includes(f.type))
 
-export const BLUEPRINTS: Blueprint[] = [
+const BASE_BLUEPRINTS: Blueprint[] = [
   {
     key: 'chat',
     cat: '外部連携',
@@ -213,7 +374,7 @@ export const BLUEPRINTS: Blueprint[] = [
         {
           type: 'create_record',
           name: 'レコードを登録',
-          config: { values: Object.fromEntries(app.fields.filter((f) => f.type !== 'section' && f.type !== 'calc').slice(0, 4).map((f) => [f.code, `{{trigger.body.${f.code}}}`])) },
+          config: { values: Object.fromEntries(app.fields.filter((f) => f.type !== 'section' && f.type !== 'related' && f.type !== 'calc').slice(0, 4).map((f) => [f.code, `{{trigger.body.${f.code}}}`])) },
         },
       ],
     }),
@@ -393,7 +554,7 @@ export const BLUEPRINTS: Blueprint[] = [
         {
           type: 'create_record',
           name: '転記先に登録',
-          config: { app_id: app.id, values: Object.fromEntries(app.fields.filter((f) => !['section', 'calc', 'file', 'table'].includes(f.type)).slice(0, 4).map((f) => [f.code, `{{record.${f.code}}}`])) },
+          config: { app_id: app.id, values: Object.fromEntries(app.fields.filter((f) => !['section', 'related', 'calc', 'file', 'table'].includes(f.type)).slice(0, 4).map((f) => [f.code, `{{record.${f.code}}}`])) },
         },
         { type: 'add_comment', name: '転記したことを残す', config: { body: '📄 {{today}} に転記しました（レコード {{steps.1.record_id}}）' } },
       ],
@@ -523,6 +684,98 @@ export const BLUEPRINTS: Blueprint[] = [
       ],
     }),
   },
+  // ---------------- 外部連携（登録済みの連携先を使う）
+  {
+    key: 'chatwork-new',
+    cat: '外部連携',
+    name: '新しいレコードを Chatwork に投稿',
+    icon: 'message',
+    desc: '登録された内容をルームに [info] 形式で投稿',
+    make: (app) => ({
+      app_id: app.id,
+      name: '新規レコードを Chatwork に投稿',
+      description: '',
+      enabled: false,
+      trigger: { type: 'record.created' },
+      conditions: [],
+      steps: [
+        {
+          type: 'connector',
+          name: 'Chatwork に投稿',
+          config: {
+            connector: 'chatwork',
+            op: 'send_message',
+            args: { room_id: '', body: `[info][title]【{{app.name}}】新しい登録[/title]${textFields(app).slice(0, 4).map((f) => `${f.label}: {{record.${f.code}}}`).join('\n')}[/info]` },
+          },
+        },
+      ],
+    }),
+  },
+  {
+    key: 'line-status',
+    cat: '外部連携',
+    name: 'ステータスの変化を LINE で知らせる',
+    icon: 'message',
+    desc: 'LINE 公式アカウントからプッシュ送信（LINE Notify の代わり）',
+    make: (app) => ({
+      app_id: app.id,
+      name: 'ステータス変更を LINE で通知',
+      description: '',
+      enabled: false,
+      trigger: { type: 'record.status' },
+      conditions: [],
+      steps: [
+        {
+          type: 'connector',
+          name: 'LINE に送信',
+          config: { connector: 'line', op: 'push_text', args: { to: '', text: `【{{app.name}}】{{record.${titleField(app)?.code ?? '$id'}}} が「{{record.$status}}」になりました` } },
+        },
+      ],
+    }),
+  },
+  {
+    key: 'teams-weekday',
+    cat: '外部連携',
+    name: '平日の朝に未完了件数を Teams へ（祝日は休み）',
+    icon: 'calendar',
+    desc: '日本の祝日なら送らない。営業日だけのリマインドに',
+    make: (app) => ({
+      app_id: app.id,
+      name: '営業日の朝に未完了件数を Teams へ',
+      description: '',
+      enabled: false,
+      trigger: { type: 'schedule', at: '09:00', days: [1, 2, 3, 4, 5] },
+      conditions: [],
+      steps: [
+        { type: 'connector', name: '祝日なら終了', config: { connector: 'holidays', op: 'check', args: { date: '{{today}}', weekend: 'はい', stop: 'はい' } } },
+        { type: 'count_records', name: '未完了を数える', config: { filters: app.settings.workflow.enabled ? [{ field: '$status', op: 'ne', value: app.settings.workflow.statuses.at(-1)?.name ?? '' }] : [] } },
+        { type: 'connector', name: 'Teams に投稿', config: { connector: 'teams', op: 'send_card', args: { title: '{{app.name}}', text: '未完了が {{steps.2.count}} 件あります（{{today}}）' } } },
+      ],
+    }),
+  },
+  {
+    key: 'zip-address',
+    cat: 'データ自動入力',
+    name: '郵便番号から住所を自動入力',
+    icon: 'search',
+    desc: '郵便番号を入れたら都道府県・市区町村・町域を住所欄に入れる（無料・登録不要）',
+    make: (app) => {
+      const zip = app.fields.find((f) => /郵便|zip/i.test(f.label + f.code))
+      const addr = app.fields.find((f) => /住所|所在地|address/i.test(f.label + f.code) && f !== zip)
+      return {
+        app_id: app.id,
+        name: '郵便番号から住所を入力',
+        description: '',
+        enabled: false,
+        trigger: { type: 'record.updated', fields: zip ? [zip.code] : [] },
+        conditions: zip ? [{ field: zip.code, op: 'not_empty', value: '' }] : [],
+        steps: [
+          { type: 'connector', name: '住所を調べる', config: { connector: 'zipcode', op: 'lookup', args: { zipcode: zip ? `{{record.${zip.code}}}` : '' } } },
+          { type: 'update_record', name: '住所に入れる', config: { values: addr ? { [addr.code]: '{{steps.1.address}}' } : {} } },
+        ],
+      }
+    },
+  },
   // ---------------- AI
   {
     key: 'ai-reply',
@@ -545,10 +798,23 @@ export const BLUEPRINTS: Blueprint[] = [
   },
 ]
 
+/** ギャラリーに出す自動化テンプレート（基本 + 追加分） */
+export const BLUEPRINTS: Blueprint[] = [...BASE_BLUEPRINTS, ...EXTRA_BLUEPRINTS]
+
 // ============================================================ 一覧
 
+type SortKey = 'attention' | 'next' | 'recent' | 'failed' | 'updated' | 'name'
+const SORTS: { key: SortKey; label: string }[] = [
+  { key: 'attention', label: '要対応順（今やるべきもの）' },
+  { key: 'next', label: '次回実行が近い順' },
+  { key: 'failed', label: '失敗が多い順' },
+  { key: 'recent', label: '最近実行した順' },
+  { key: 'updated', label: '最近編集した順' },
+  { key: 'name', label: '名前順' },
+]
+
 export function AutomationList({ query }: { query: URLSearchParams }) {
-  const { tid, apps } = useTenant()
+  const { tid, apps, aiEnabled } = useTenant()
   const appFilter = query.get('app') ? Number(query.get('app')) : null
   const [list, setList] = useState<Automation[] | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -570,6 +836,78 @@ export function AutomationList({ query }: { query: URLSearchParams }) {
       toast.error(errorMessage(e))
     }
   }
+
+  const duplicate = async (a: Automation) => {
+    try {
+      const r: Automation = await post(`/t/${tid}/automations`, {
+        app_id: a.app_id,
+        name: `${a.name}（コピー）`.slice(0, 100),
+        description: a.description,
+        enabled: false,
+        trigger: a.trigger,
+        conditions: a.conditions,
+        steps: a.steps,
+      })
+      toast.success('複製しました。停止中の状態で作成したので、内容を確認してから有効にしてください')
+      navigate(`/t/${tid}/automations/${r.id}`)
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
+  }
+  const remove = async (a: Automation) => {
+    if (!(await confirmDialog({ title: `自動化「${a.name}」を削除しますか？`, message: '実行履歴も削除されます。', confirmLabel: '削除する', danger: true }))) return
+    try {
+      await del(`/t/${tid}/automations/${a.id}`)
+      toast.success('削除しました')
+      load()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
+  }
+
+  // 並べ替え・絞り込み（並べ替えはこのブラウザに記憶）
+  const [sort, setSortState] = useState<SortKey>(() => {
+    try {
+      const v = localStorage.getItem('auto-sort') as SortKey | null
+      return v && SORTS.some((s) => s.key === v) ? v : 'attention'
+    } catch {
+      return 'attention'
+    }
+  })
+  const setSort = (v: SortKey) => {
+    setSortState(v)
+    try {
+      localStorage.setItem('auto-sort', v)
+    } catch {
+      /* 保存できなくても動作には影響しない */
+    }
+  }
+  const [show, setShow] = useState<'all' | 'todo' | 'on' | 'off'>('all')
+  const [q, setQ] = useState('')
+  const [now, setNow] = useState(() => new Date())
+  useEffect(() => {
+    const t = setInterval(() => setNow(new Date()), 60000)
+    return () => clearInterval(t)
+  }, [])
+
+  const rows = useMemo(() => (list ?? []).map((a) => ({ a, att: attentionOf(a, aiEnabled, now) })), [list, aiEnabled, now])
+  const todoCount = rows.filter((r) => r.att.score >= 10).length
+  const shown = useMemo(() => {
+    const kw = q.trim().toLowerCase()
+    const time = (s: string | null) => (s ? new Date(s).getTime() : 0)
+    const cmp: Record<SortKey, (x: (typeof rows)[number], y: (typeof rows)[number]) => number> = {
+      attention: (x, y) => y.att.score - x.att.score || time(y.a.last_run_at) - time(x.a.last_run_at),
+      next: (x, y) => (x.att.next?.getTime() ?? Infinity) - (y.att.next?.getTime() ?? Infinity) || y.att.score - x.att.score,
+      recent: (x, y) => time(y.a.last_run_at) - time(x.a.last_run_at),
+      failed: (x, y) => (y.a.failed_24h ?? 0) - (x.a.failed_24h ?? 0) || Number(y.a.last_status === 'failed') - Number(x.a.last_status === 'failed'),
+      updated: (x, y) => time(y.a.updated_at) - time(x.a.updated_at),
+      name: (x, y) => x.a.name.localeCompare(y.a.name, 'ja'),
+    }
+    return rows
+      .filter(({ a, att }) => (show === 'todo' ? att.score >= 10 : show === 'on' ? a.enabled : show === 'off' ? !a.enabled : true))
+      .filter(({ a }) => !kw || `${a.name} ${a.description} ${a.app_name ?? ''}`.toLowerCase().includes(kw))
+      .sort(cmp[sort])
+  }, [rows, sort, show, q])
 
   const manageable = (apps ?? []).filter((a) => a.perms.manage)
   return (
@@ -606,38 +944,109 @@ export function AutomationList({ query }: { query: URLSearchParams }) {
           )}
         </Empty>
       ) : (
-        <div className="auto-list">
-          {list.map((a) => (
-            <div key={a.id} className={'auto-card' + (a.enabled ? '' : ' off')}>
-              <a className="auto-main" href={`#/t/${tid}/automations/${a.id}`}>
-                <span className="auto-icon">
-                  <Icon name={TRIGGERS.find((t) => t.type === a.trigger.type)?.icon ?? 'zap'} />
-                </span>
-                <span className="grow">
-                  <b>{a.name}</b>
-                  <span className="muted small block">
-                    {a.app_icon || '📄'} {a.app_name} ・ {triggerSummary(a.trigger)} → {a.steps.length}ステップ
-                  </span>
-                </span>
-              </a>
-              <span className="auto-stats small">
-                <StatusBadge status={a.last_status} />
-                <span className="muted">{a.last_run_at ? fmtRelative(a.last_run_at) : ''}</span>
-                {(a.success_24h ?? 0) + (a.failed_24h ?? 0) > 0 && (
-                  <span className="muted">
-                    24h: <span className="ok-text">{a.success_24h}</span> / <span className={a.failed_24h ? 'field-error' : ''}>{a.failed_24h}</span>
-                  </span>
-                )}
-              </span>
-              {a.can_manage && (
-                <label className="switch" title={a.enabled ? '有効（クリックで停止）' : '停止中（クリックで有効化）'}>
-                  <input type="checkbox" checked={a.enabled} onChange={() => toggle(a)} />
-                  <span />
-                </label>
-              )}
+        <>
+          <div className="toolbar auto-toolbar">
+            <div className="seg" role="group" aria-label="表示する自動化">
+              {(
+                [
+                  ['all', `すべて（${rows.length}）`],
+                  ['todo', `要対応（${todoCount}）`],
+                  ['on', '有効'],
+                  ['off', '停止中'],
+                ] as const
+              ).map(([k, label]) => (
+                <button key={k} className={(show === k ? 'selected' : '') + (k === 'todo' && todoCount ? ' has-todo' : '')} aria-pressed={show === k} onClick={() => setShow(k)}>
+                  {label}
+                </button>
+              ))}
             </div>
-          ))}
-        </div>
+            <div className="search-form">
+              <Icon name="search" size={16} />
+              <input className="search" type="search" placeholder="名前・アプリで検索" value={q} onChange={(e) => setQ(e.target.value)} aria-label="自動化を検索" />
+            </div>
+            <div className="spacer" />
+            <label className="inline-field small">
+              <span className="muted">並べ替え</span>
+              <select value={sort} onChange={(e) => setSort(e.target.value as SortKey)} aria-label="並べ替え">
+                {SORTS.map((s) => (
+                  <option key={s.key} value={s.key}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          {sort === 'attention' && show !== 'todo' && (
+            <p className="muted small auto-hint">
+              {todoCount
+                ? `手を付ける必要がある自動化が ${todoCount} 件あります（失敗・設定未完了・未使用のもの）。上から順に確認してください。`
+                : 'いま対応が必要な自動化はありません。'}
+            </p>
+          )}
+          {shown.length === 0 ? (
+            <Empty icon="zap">
+              <p>{show === 'todo' ? '対応が必要な自動化はありません。' : '条件に合う自動化がありません。'}</p>
+            </Empty>
+          ) : (
+            <div className="auto-list">
+              {shown.map(({ a, att }) => (
+                <div key={a.id} className={'auto-card' + (a.enabled ? '' : ' off') + (att.score >= 90 ? ' urgent' : att.score >= 10 ? ' todo' : '')}>
+                  <a className="auto-main" href={`#/t/${tid}/automations/${a.id}`}>
+                    <span className="auto-icon">
+                      <Icon name={TRIGGERS.find((t) => t.type === a.trigger.type)?.icon ?? 'zap'} />
+                    </span>
+                    <span className="grow">
+                      <b>{a.name}</b>
+                      <span className="muted small block">
+                        {a.app_icon || '📄'} {a.app_name} ・ {triggerSummary(a.trigger)} → {a.steps.filter((s) => !s.disabled).length}ステップ
+                      </span>
+                      {(att.reasons.length > 0 || att.next) && (
+                        <span className="auto-reasons">
+                          {att.reasons.map((r) => (
+                            <span key={r.text} className={'reason ' + r.tone}>
+                              {r.text}
+                            </span>
+                          ))}
+                          {att.next && (
+                            <span className="reason next">
+                              <Icon name="clock" size={12} /> 次回 {fmtNextRun(att.next, now)}
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </span>
+                  </a>
+                  <span className="auto-stats small">
+                    <StatusBadge status={a.last_status} />
+                    <span className="muted">{a.last_run_at ? fmtRelative(a.last_run_at) : ''}</span>
+                    {(a.success_24h ?? 0) + (a.failed_24h ?? 0) > 0 && (
+                      <span className="muted">
+                        24h: <span className="ok-text">{a.success_24h}</span> / <span className={a.failed_24h ? 'field-error' : ''}>{a.failed_24h}</span>
+                      </span>
+                    )}
+                  </span>
+                  {a.can_manage && (
+                    <span className="auto-actions">
+                      <a className="icon-btn" href={`#/t/${tid}/automations/${a.id}`} title="編集" aria-label={`「${a.name}」を編集`}>
+                        <Icon name="edit" size={15} />
+                      </a>
+                      <button className="icon-btn" onClick={() => duplicate(a)} title="複製して編集（停止中で作成）" aria-label={`「${a.name}」を複製`}>
+                        <Icon name="copy" size={15} />
+                      </button>
+                      <button className="icon-btn" onClick={() => remove(a)} title="削除" aria-label={`「${a.name}」を削除`}>
+                        <Icon name="trash" size={15} />
+                      </button>
+                      <label className="switch" title={a.enabled ? '有効（クリックで停止）' : '停止中（クリックで有効化）'}>
+                        <input type="checkbox" checked={a.enabled} onChange={() => toggle(a)} />
+                        <span />
+                      </label>
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
       )}
       {pick && <NewAutomationModal onClose={() => setPick(false)} defaultApp={appFilter} />}
     </div>
@@ -712,9 +1121,21 @@ export function AutomationEditor({ id, query }: { id: number | null; query: URLS
   const [app, setApp] = useState<AppDef | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
-  const [adding, setAdding] = useState(false)
+  /** ステップを差し込む位置（null: ピッカーを閉じている） */
+  const [inserting, setInserting] = useState<number | null>(null)
   const [runsKey, setRunsKey] = useState(0)
   const lastFocus = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null)
+  const saveRef = useRef<() => void>(() => {})
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        saveRef.current()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   // 読み込み（既存 or 新規＋テンプレート）
   useEffect(() => {
@@ -751,14 +1172,26 @@ export function AutomationEditor({ id, query }: { id: number | null; query: URLS
   const trig = TRIGGERS.find((t) => t.type === draft.trigger.type)
   const recordBased = trig?.record ?? false
   const setStep = (i: number, s: Partial<Step>) => set({ steps: draft.steps.map((x, j) => (j === i ? { ...x, ...s } : x)) })
+  // 並べ替え・挿入・削除のたびに {{steps.N.…}} の番号を付け直す
+  const idx = draft.steps.map((_, j) => j)
   const moveStep = (i: number, d: number) => {
-    const s = [...draft.steps]
-    const [x] = s.splice(i, 1)
-    s.splice(i + d, 0, x)
-    set({ steps: s })
+    const o: (number | Step)[] = [...idx]
+    const [x] = o.splice(i, 1)
+    o.splice(i + d, 0, x)
+    set({ steps: reorderSteps(draft.steps, o) })
   }
+  const removeStep = (i: number) => set({ steps: reorderSteps(draft.steps, idx.filter((j) => j !== i)) })
+  const insertStep = (at: number, step: Step) => {
+    const o: (number | Step)[] = [...idx]
+    o.splice(at, 0, step)
+    set({ steps: reorderSteps(draft.steps, o) })
+  }
+  const duplicateStep = (i: number) => insertStep(i + 1, { ...structuredClone(draft.steps[i]), name: draft.steps[i].name ? `${draft.steps[i].name}（コピー）` : '' })
+  const issues = automationIssues(draft, aiEnabled, app)
+  const stepIssues = (n: number) => issues.filter((x) => x.step === n)
 
   const save = async () => {
+    if (saving || !dirty || draft.steps.length === 0) return
     setSaving(true)
     setError(null)
     try {
@@ -773,6 +1206,18 @@ export function AutomationEditor({ id, query }: { id: number | null; query: URLS
       setSaving(false)
     }
   }
+  saveRef.current = save
+  const duplicateAll = async () => {
+    if (!saved) return
+    if (dirty && !(await confirmDialog({ title: '保存していない変更があります', message: '画面の内容（未保存の変更を含む）で複製します。元の自動化には反映されません。', confirmLabel: '複製する' }))) return
+    try {
+      const r: Automation = await post(`/t/${tid}/automations`, { ...draft, name: `${draft.name}（コピー）`.slice(0, 100), enabled: false })
+      toast.success('複製しました（停止中）')
+      navigate(`/t/${tid}/automations/${r.id}`)
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
+  }
   const remove = async () => {
     if (!saved) return
     if (!(await confirmDialog({ title: `自動化「${saved.name}」を削除しますか？`, message: '実行履歴も削除されます。', confirmLabel: '削除する', danger: true }))) return
@@ -785,7 +1230,7 @@ export function AutomationEditor({ id, query }: { id: number | null; query: URLS
   const vars: { label: string; value: string }[] = [
     ...(recordBased || draft.trigger.type === 'record.deleted'
       ? [
-          ...app.fields.filter((f) => f.type !== 'section').map((f) => ({ label: f.label, value: `{{record.${f.code}}}` })),
+          ...app.fields.filter((f) => f.type !== 'section' && f.type !== 'related').map((f) => ({ label: f.label, value: `{{record.${f.code}}}` })),
           { label: 'レコード番号', value: '{{record.$id}}' },
           ...(app.settings.workflow.enabled ? [{ label: 'ステータス', value: '{{record.$status}}' }] : []),
         ]
@@ -801,6 +1246,7 @@ export function AutomationEditor({ id, query }: { id: number | null; query: URLS
         http_request: [['応答', 'body'], ['ステータス', 'status']],
         create_record: [['作成した番号', 'record_id']],
         count_records: [['件数', 'count']],
+        connector: [['応答', 'body'], ['テキスト（MCP）', 'text'], ['JSON（MCP）', 'json']],
       }
       return (out[s.type] ?? []).map(([l, k]) => ({ label: `ステップ${n}: ${l}`, value: `{{steps.${n}.${k}}}` }))
     }),
@@ -830,15 +1276,29 @@ export function AutomationEditor({ id, query }: { id: number | null; query: URLS
             {draft.enabled ? '有効' : '停止中'}
           </label>
           {saved && (
+            <button className="btn ghost" onClick={duplicateAll} title="この内容をもとに別の自動化を作る（停止中で作成）">
+              <Icon name="copy" size={16} /> 複製
+            </button>
+          )}
+          {saved && (
             <button className="btn ghost danger" onClick={remove}>
               <Icon name="trash" size={16} /> 削除
             </button>
           )}
-          <button className="btn primary" onClick={save} disabled={saving || !dirty || draft.steps.length === 0}>
+          <button className="btn primary" onClick={save} disabled={saving || !dirty || draft.steps.length === 0} title="Ctrl+S でも保存できます">
             {saving ? '保存中…' : dirty ? '保存' : '保存済み'}
           </button>
         </div>
       </div>
+      <textarea
+        className="auto-desc"
+        rows={draft.description ? 2 : 1}
+        value={draft.description}
+        maxLength={1000}
+        onChange={(e) => set({ description: e.target.value })}
+        placeholder="メモ（何のための自動化か、担当者、注意点など）"
+        aria-label="自動化の説明"
+      />
       <ErrorBox error={error} />
 
       <div className="auto-layout">
@@ -901,21 +1361,42 @@ export function AutomationEditor({ id, query }: { id: number | null; query: URLS
 
           {/* ---- ステップ ---- */}
           {draft.steps.map((s, i) => (
-            <section key={i} className={'flow-card step' + (STEPS.find((x) => x.type === s.type)?.record && !recordBased ? ' invalid-card' : '')}>
+            <div key={i} className="flow-item">
+            {inserting === i ? (
+              <StepPicker recordBased={recordBased} onPick={(st) => (insertStep(i, st), setInserting(null))} onCancel={() => setInserting(null)} />
+            ) : (
+              <button className="flow-insert" onClick={() => setInserting(i)} title={`ステップ${i + 1}の前に追加`} aria-label={`ステップ${i + 1}の前にステップを追加`}>
+                <Icon name="plus" size={13} />
+              </button>
+            )}
+            <section id={`step-${i + 1}`} className={'flow-card step' + (s.disabled ? ' step-off' : '') + (stepIssues(i + 1).some((x) => x.level === 'error') ? ' invalid-card' : '')}>
               <div className="flow-head">
                 <span className="step-num">{i + 1}</span>
                 <Icon name={STEPS.find((x) => x.type === s.type)?.icon ?? 'zap'} size={16} />
                 <input className="step-name" value={s.name} placeholder={STEPS.find((x) => x.type === s.type)?.label} onChange={(e) => setStep(i, { name: e.target.value })} />
+                {s.disabled && <span className="tag">無効化中</span>}
+                <label className="switch small-switch" title={s.disabled ? 'このステップは飛ばします（クリックで有効化）' : '有効（クリックで一時的に無効化）'}>
+                  <input type="checkbox" checked={!s.disabled} onChange={(e) => setStep(i, { disabled: !e.target.checked || undefined })} aria-label={`ステップ${i + 1}を実行する`} />
+                  <span />
+                </label>
+                <button className="icon-btn" onClick={() => duplicateStep(i)} title="このステップを複製" aria-label="複製">
+                  <Icon name="copy" size={15} />
+                </button>
                 <button className="icon-btn" onClick={() => moveStep(i, -1)} disabled={i === 0} aria-label="上へ">
                   <Icon name="arrowUp" size={15} />
                 </button>
                 <button className="icon-btn" onClick={() => moveStep(i, 1)} disabled={i === draft.steps.length - 1} aria-label="下へ">
                   <Icon name="arrowDown" size={15} />
                 </button>
-                <button className="icon-btn" onClick={() => set({ steps: draft.steps.filter((_, j) => j !== i) })} aria-label="削除">
+                <button className="icon-btn" onClick={() => removeStep(i)} aria-label="削除">
                   <Icon name="x" size={15} />
                 </button>
               </div>
+              {stepIssues(i + 1).map((x) => (
+                <p key={x.text} className={(x.level === 'error' ? 'field-error' : 'warn-text') + ' small'}>
+                  {x.text.replace(/^ステップ\d+: /, '')}
+                </p>
+              ))}
               <StepConfig step={s} app={app} recordBased={recordBased} aiEnabled={aiEnabled} onChange={(config) => setStep(i, { config })} />
               <details className="step-adv" open={!!(s.when?.length || s.retries)}>
                 <summary>
@@ -953,32 +1434,14 @@ export function AutomationEditor({ id, query }: { id: number | null; query: URLS
                 </div>
               </details>
             </section>
+            </div>
           ))}
 
           <div className="flow-add">
-            {adding ? (
-              <div className="step-picker">
-                {STEPS.filter((s) => !s.record || recordBased).map((s) => (
-                  <button
-                    key={s.type}
-                    onClick={() => {
-                      set({ steps: [...draft.steps, { type: s.type, name: '', config: defaultConfig(s.type) }] })
-                      setAdding(false)
-                    }}
-                  >
-                    <Icon name={s.icon} />
-                    <span>
-                      <b>{s.label}</b>
-                      <span className="muted small">{s.desc}</span>
-                    </span>
-                  </button>
-                ))}
-                <button className="ghost-cancel" onClick={() => setAdding(false)}>
-                  キャンセル
-                </button>
-              </div>
+            {inserting === draft.steps.length ? (
+              <StepPicker recordBased={recordBased} onPick={(st) => (insertStep(draft.steps.length, st), setInserting(null))} onCancel={() => setInserting(null)} />
             ) : (
-              <button className="btn" onClick={() => setAdding(true)}>
+              <button className="btn" onClick={() => setInserting(draft.steps.length)}>
                 <Icon name="plus" size={16} /> ステップを追加
               </button>
             )}
@@ -986,6 +1449,28 @@ export function AutomationEditor({ id, query }: { id: number | null; query: URLS
         </div>
 
         <aside className="auto-side">
+          <div className={'panel check-panel' + (issues.some((x) => x.level === 'error') ? ' has-error' : issues.length ? ' has-warn' : ' ok')}>
+            <h3>設定のチェック</h3>
+            {issues.length === 0 ? (
+              <p className="small ok-text">
+                <Icon name="check" size={14} /> このまま動かせる状態です
+              </p>
+            ) : (
+              <ul className="issue-list">
+                {issues.map((x) => (
+                  <li key={x.text} className={x.level}>
+                    {x.step ? (
+                      <button className="link-btn" onClick={() => document.getElementById(`step-${x.step}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })}>
+                        {x.text}
+                      </button>
+                    ) : (
+                      x.text
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
           <div className="panel">
             <h3>変数</h3>
             <p className="muted small">クリックすると、最後に選んだ入力欄に差し込みます。</p>
@@ -1013,6 +1498,25 @@ export function AutomationEditor({ id, query }: { id: number | null; query: URLS
   )
 }
 
+function StepPicker({ recordBased, onPick, onCancel }: { recordBased: boolean; onPick: (s: Step) => void; onCancel: () => void }) {
+  return (
+    <div className="step-picker">
+      {STEPS.filter((s) => !s.record || recordBased).map((s) => (
+        <button key={s.type} onClick={() => onPick({ type: s.type, name: '', config: defaultConfig(s.type) })}>
+          <Icon name={s.icon} />
+          <span>
+            <b>{s.label}</b>
+            <span className="muted small">{s.desc}</span>
+          </span>
+        </button>
+      ))}
+      <button className="ghost-cancel" onClick={onCancel}>
+        キャンセル
+      </button>
+    </div>
+  )
+}
+
 function defaultConfig(type: string): any {
   switch (type) {
     case 'filter':
@@ -1028,13 +1532,15 @@ function defaultConfig(type: string): any {
       return { prompt: '', save_to: '' }
     case 'count_records':
       return { filters: [] }
+    case 'connector':
+      return { op: '', args: {} }
     default:
       return {}
   }
 }
 
 function TriggerOptions({ app, trigger, onChange, hookUrl }: { app: AppDef; trigger: Trigger; onChange: (t: Trigger) => void; hookUrl: string | null }) {
-  const fields = app.fields.filter((f) => f.type !== 'section')
+  const fields = app.fields.filter((f) => f.type !== 'section' && f.type !== 'related')
   if (trigger.type === 'record.updated')
     return (
       <div className="sub-panel stack">
@@ -1136,7 +1642,7 @@ export function CopyField({ value }: { value: string }) {
 }
 
 function ValueRows({ fields, values, onChange }: { fields: Field[]; values: Record<string, any>; onChange: (v: Record<string, any>) => void }) {
-  const editable = fields.filter((f) => !['section', 'calc', 'file'].includes(f.type))
+  const editable = fields.filter((f) => !['section', 'related', 'calc', 'file'].includes(f.type))
   const entries = Object.entries(values ?? {})
   const unused = editable.filter((f) => !(f.code in (values ?? {})))
   return (
@@ -1386,6 +1892,8 @@ function StepConfig({ step, app, recordBased, aiEnabled, onChange }: { step: Ste
           )}
         </>
       )
+    case 'connector':
+      return <ConnectorStepConfig config={c} onChange={onChange} />
     case 'count_records':
       return (
         <div className="stack tight">
@@ -1478,11 +1986,13 @@ function TestPanel({ auto, dirty, onRun }: { auto: Automation; dirty: boolean; o
 function RecentRuns({ automationId }: { automationId: number }) {
   const { tid } = useTenant()
   const [runs, setRuns] = useState<RunLog[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const [open, setOpen] = useState<number | null>(null)
   const load = useCallback(() => {
+    setError(null)
     get(`/t/${tid}/automation-runs?automation_id=${automationId}`)
       .then((r) => setRuns(r.runs))
-      .catch(() => setRuns([]))
+      .catch((e) => setError(errorMessage(e)))
   }, [tid, automationId])
   useEffect(() => {
     load()
@@ -1497,8 +2007,9 @@ function RecentRuns({ automationId }: { automationId: number }) {
           <Icon name="history" size={15} />
         </button>
       </div>
+      <ErrorBox error={error} onRetry={load} />
       {runs === null ? (
-        <Loading />
+        !error && <Loading />
       ) : runs.length === 0 ? (
         <p className="muted small">まだ実行されていません</p>
       ) : (
@@ -1525,12 +2036,17 @@ function RecentRuns({ automationId }: { automationId: number }) {
 export function RunModal({ runId, onClose }: { runId: number; onClose: () => void }) {
   const { tid } = useTenant()
   const [run, setRun] = useState<RunLog | null>(null)
-  useEffect(() => {
-    get(`/t/${tid}/automation-runs/${runId}`).then(setRun).catch(() => {})
+  const [error, setError] = useState<string | null>(null)
+  const load = useCallback(() => {
+    setError(null)
+    get(`/t/${tid}/automation-runs/${runId}`)
+      .then(setRun)
+      .catch((e) => setError(errorMessage(e)))
   }, [tid, runId])
+  useEffect(load, [load])
   return (
     <Modal title={`実行 #${run?.id ?? runId}`} onClose={onClose} wide>
-      {run ? <RunView run={run} onReplace={setRun} /> : <Loading />}
+      {error ? <ErrorBox error={error} onRetry={load} /> : run ? <RunView run={run} onReplace={setRun} /> : <Loading />}
     </Modal>
   )
 }

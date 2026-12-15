@@ -54,7 +54,7 @@ export function fieldKind(app: AppDef, code: string): string {
 
 export function filterableFields(app: AppDef) {
   const list: { code: string; label: string }[] = app.fields
-    .filter((f) => f.type !== 'section' && f.type !== 'table')
+    .filter((f) => f.type !== 'section' && f.type !== 'related' && f.type !== 'table')
     .map((f) => ({ code: f.code, label: f.label }))
   for (const s of SYSTEM_FIELDS) {
     if ((s.code === '$status' || s.code === '$assignee') && !app.settings.workflow.enabled) continue

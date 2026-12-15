@@ -51,12 +51,15 @@ pub async fn get_one(ctx: TenantCtx, Path((_, aid)): Path<(String, i64)>) -> App
             if !p.view {
                 return Err(AppError::NotFound);
             }
-            let mut v = app.to_json();
+            // 項目単位の権限: 見せない項目は定義ごと返さない。編集できない項目は field_perms.readonly で伝える
+            let fp = perm::FieldPerms::compute(&actor, &app, &p);
+            let mut v = fp.visible_app(&app).to_json();
             if !p.manage {
                 // Webhook の URL・署名シークレットは管理者以外に見せない
                 v["settings"]["webhooks"] = json!([]);
             }
             v["perms"] = serde_json::to_value(p)?;
+            v["field_perms"] = fp.to_json();
             Ok(v)
         })
         .await?;
@@ -82,6 +85,16 @@ pub struct AppReq {
 
 fn yes() -> bool {
     true
+}
+
+/// Encrypt webhook secrets before persisting app settings (load_app decrypts them).
+fn encrypt_webhook_secrets(settings: &mut AppSettings) -> AppResult<()> {
+    for h in &mut settings.webhooks {
+        if !h.secret.is_empty() {
+            h.secret = crate::secrets::encrypt_str(&h.secret)?;
+        }
+    }
+    Ok(())
 }
 
 fn check_req(r: &AppReq, settings: &AppSettings) -> AppResult<()> {
@@ -120,9 +133,26 @@ fn check_lookups(c: &rusqlite::Connection, tid: &str, fields: &[Field], self_id:
     Ok(())
 }
 
+/// 関連レコード一覧の参照先アプリと一致フィールドが存在するか確認
+fn check_related(c: &rusqlite::Connection, tid: &str, fields: &[Field], self_id: Option<i64>) -> AppResult<()> {
+    for f in fields {
+        if let Some(r) = &f.related {
+            if Some(r.app_id) == self_id {
+                continue;
+            }
+            let src = load_app(c, tid, r.app_id).map_err(|_| bad(format!("「{}」の参照先アプリが存在しません", f.label)))?;
+            if !src.fields.iter().any(|x| x.code == r.match_field) {
+                return Err(bad(format!("「{}」の参照先で一致フィールド「{}」が存在しません", f.label, r.match_field)));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn create(State(st): State<AppState>, ctx: TenantCtx, Json(r): Json<AppReq>) -> AppResult<Json<Value>> {
     let mut settings = r.settings.clone().unwrap_or_default();
     validate_webhooks(&mut settings.webhooks, st.config.webhook_allow_private).map_err(bad)?;
+    encrypt_webhook_secrets(&mut settings)?;
     check_req(&r, &settings)?;
     let (tid, uid) = (ctx.tid.clone(), ctx.user.id.clone());
     let id = ctx
@@ -133,6 +163,7 @@ pub async fn create(State(st): State<AppState>, ctx: TenantCtx, Json(r): Json<Ap
                 return Err(bad("1つの組織で作成できるアプリは500個までです"));
             }
             check_lookups(c, &tid, &r.fields, None)?;
+            check_related(c, &tid, &r.fields, None)?;
             let ts = now();
             c.execute(
                 "INSERT INTO apps (tenant_id, name, description, icon, fields, settings, published, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
@@ -177,8 +208,10 @@ pub async fn update(
                 }
             }
             validate_webhooks(&mut settings.webhooks, allow_private).map_err(bad)?;
+            encrypt_webhook_secrets(&mut settings)?;
             check_req(&r, &settings)?;
             check_lookups(c, &tid, &r.fields, Some(aid))?;
+            check_related(c, &tid, &r.fields, Some(aid))?;
             c.execute(
                 "UPDATE apps SET name = ?1, description = ?2, icon = ?3, fields = ?4, settings = ?5, published = ?6, updated_at = ?7, revision = revision + 1 WHERE tenant_id = ?8 AND id = ?9",
                 params![r.name.trim(), r.description, r.icon, serde_json::to_string(&r.fields)?, serde_json::to_string(&settings)?, r.published as i64, now(), tid, aid],

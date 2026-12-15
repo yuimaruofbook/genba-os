@@ -154,7 +154,7 @@ NocoDB・Directus・NocoBase は各製品の推奨または既定に近い構成
 node tools/compare-bench.mjs --genba http://127.0.0.1:8092 --nocodb http://127.0.0.1:8095 --directus http://127.0.0.1:8099 --records 100000
 ```
 
-現場OS は `GENBA_AUTH=password` で起動する（ベンチマークが新規登録 API を使うため）。
+現場OS は `GENBA_ALLOW_SIGNUP=true` で起動する（ベンチマークが新規登録 API を使うため）。
 NocoDB は `npm install nocodb@0.301.3 express@4` した別フォルダで `NC_DISABLE_TELE=true` などを設定して `Noco.init()` で起動。
 Directus は `npm install directus@12.7.0` した別フォルダで `DB_CLIENT=sqlite3 TELEMETRY=false RATE_LIMITER_ENABLED=false` を設定して `directus bootstrap` → `directus start`（管理者メールは `.test` ドメインだと拒否されるため `example.com` を使用）。
 

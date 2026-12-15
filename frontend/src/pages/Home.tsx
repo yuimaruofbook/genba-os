@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { errorMessage, get, qs } from '../api'
 import { Icon } from '../components/icons'
 import { ErrorBox, Skeleton } from '../components/ui'
@@ -23,19 +23,22 @@ function greeting() {
 }
 
 export function Home() {
-  const { tid, members, isAdmin, apps: sideApps } = useTenant()
+  const { tid, members, isAdmin, apps: sideApps, appsError, reloadApps } = useTenant()
   const { me, noLogin } = useSession()
   const [stats, setStats] = useState<{ apps: Stat[]; assigned_total: number } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [q, setQ] = useState('')
 
-  useEffect(() => {
+  const load = useCallback(() => {
+    setError(null)
     get(`/t/${tid}/stats`)
       .then(setStats)
       .catch((e) => setError(errorMessage(e)))
   }, [tid])
+  useEffect(load, [load])
 
-  if (error) return <ErrorBox error={error} />
+  if (appsError) return <ErrorBox error={appsError} onRetry={reloadApps} />
+  if (error) return <ErrorBox error={error} onRetry={load} />
   const apps: AppSummary[] | null = sideApps
   const statOf = (id: number) => stats?.apps.find((s) => s.id === id)
   const total = (stats?.apps ?? []).reduce((s, a) => s + a.total, 0)
@@ -172,7 +175,7 @@ export function Home() {
           <h2>
             <Icon name="grid" size={17} /> すべてのアプリ
           </h2>
-          {(apps?.length ?? 0) > 6 && <input className="search" placeholder="アプリを検索" value={q} onChange={(e) => setQ(e.target.value)} />}
+          <input className="search" aria-label="アプリを検索" placeholder="アプリを検索" value={q} onChange={(e) => setQ(e.target.value)} />
         </div>
         {apps === null ? (
           <div className="app-grid">
@@ -182,6 +185,7 @@ export function Home() {
           </div>
         ) : (
           <div className="app-grid">
+            {q && shown.length === 0 && <p className="muted" style={{ gridColumn: '1 / -1' }}>「{q}」に一致するアプリはありません</p>}
             {shown.map((a) => {
               const st = statOf(a.id)
               return (
