@@ -218,7 +218,7 @@ export interface Me {
   user: { id: string; email: string; name: string; created_at: string; totp_enabled?: boolean; has_password?: boolean }
   tenants: TenantRef[]
   csrf?: string
-  /** none: ログインなし（ローカル利用） / password: メール＋パスワード */
+  /** password: メール＋パスワード（既定） / none: ログインなし（ローカル利用） */
   auth_mode?: 'none' | 'password'
 }
 

@@ -4,7 +4,8 @@
 
 ## 公開前の共通設定
 
-- [ ] `GENBA_AUTH=password` を設定した（ログインなしモード `none` はこのPC専用で、非ループバック宛てでは起動自体が止まる。`GENBA_ALLOW_INSECURE_NO_AUTH=true` による例外許可は使わない）。
+- [ ] 起動ログのセットアップコードで管理者アカウントを作り、2段階認証を有効にした。
+- [ ] `GENBA_AUTH=none` を設定していない（ログインなしモードはこのPC専用で、非ループバック宛てでは起動自体が止まる。`GENBA_ALLOW_INSECURE_NO_AUTH=true` による例外許可は使わない）。
 - [ ] `GENBA_BIND` の待ち受けを制限した（リバースプロキシ背後なら `127.0.0.1` 等のローカル/内部アドレスのみにし、プロキシ以外から直接アプリへ届かないようにする）。
 - [ ] `GENBA_OPEN_BROWSER=0` を設定した（サーバー運用ではブラウザを開かない）。
 - [ ] `GENBA_DATA_DIR` は永続ディスク上にあり、バックアップ対象に含まれるパスにした。
@@ -34,7 +35,7 @@
 
 ## SSO（OIDC）設定（Google Workspace / Microsoft Entra ID）
 
-- [ ] `GENBA_AUTH=password` の上で、`GENBA_OIDC_ISSUER` / `GENBA_OIDC_CLIENT_ID` / `GENBA_OIDC_CLIENT_SECRET` の3つを設定した（どれか1つだけの指定では起動が止まる。`GENBA_PUBLIC_URL=https://<公開ホスト>` と `GENBA_SECURE_COOKIE=true` も必要）。
+- [ ] `GENBA_OIDC_ISSUER` / `GENBA_OIDC_CLIENT_ID` / `GENBA_OIDC_CLIENT_SECRET` の3つを設定した（どれか1つだけの指定では起動が止まる。`GENBA_PUBLIC_URL=https://<公開ホスト>` と `GENBA_SECURE_COOKIE=true` も必要）。
 - [ ] IdP 側にリダイレクトURIとして `{GENBA_PUBLIC_URL}/api/auth/oidc/callback` を正確に登録した（例: `https://genba.example.com/api/auth/oidc/callback`）。
 - [ ] Google Workspace では、Google Cloud の OAuth クライアント（種類: Web アプリケーション）を作成し、上記URIを「承認済みのリダイレクト URI」に登録した。`GENBA_OIDC_ISSUER=https://accounts.google.com` とし、発行されたクライアントID・シークレットを設定した。必要に応じて `GENBA_OIDC_ALLOWED_DOMAINS` に自組織のドメイン（例: `example.co.jp`）を設定した。
 - [ ] Microsoft Entra ID では、アプリ登録のプラットフォームに「Web」を追加し、上記URIをリダイレクトURIとして登録した（クライアントシークレットは「証明書とシークレット」で発行）。`GENBA_OIDC_ISSUER=https://login.microsoftonline.com/<テナントID>/v2.0` とした。トークンに `email` クレームが含まれるよう、必要に応じてトークン構成でメールアドレスのオプションクレームを追加した（`email` クレームが無い場合は SSO ログインできない）。

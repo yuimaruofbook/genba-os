@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, errorMessage, get, post } from '../api'
 import { Icon } from '../components/icons'
+import { TotpEnroll } from '../components/TotpEnroll'
 import { ErrorBox } from '../components/ui'
 import { navigate } from '../router'
 import { useSession } from '../session'
@@ -56,6 +57,7 @@ const SSO_ERROR_MESSAGES: Record<string, string> = {
   unverified: 'SSOプロバイダーでメールアドレスの確認ができていません',
   domain: 'このメールアドレスのドメインではSSOログインできません',
   not_found: 'このSSOアカウントに対応するユーザーが見つかりません。先に新規登録するか、管理者に連絡してください',
+  setup: '先に管理者の初回設定を完了してください',
   internal: 'SSOログインに失敗しました。しばらくしてからもう一度お試しください',
 }
 
@@ -75,11 +77,13 @@ export function Login() {
   })
   const [busy, setBusy] = useState(false)
   const [ssoPending] = useState(() => hashQuery().get('sso_pending') ?? '')
+  const [allowSignup, setAllowSignup] = useState(false)
   const [oidc, setOidc] = useState<{ enabled: boolean; name: string } | null>(null)
   useEffect(() => {
     get('/config')
       .then((c) => {
         if (c?.oidc) setOidc(c.oidc)
+        setAllowSignup(!!c?.allow_signup)
       })
       .catch(() => {})
   }, [])
@@ -156,11 +160,91 @@ export function Login() {
           <p className="center small">
             <a href="#/forgot">パスワードをお忘れの方</a>
           </p>
-          <p className="center small">
-            アカウントをお持ちでない方は <a href="#/signup">新規登録（無料）</a>
-          </p>
+          {allowSignup && (
+            <p className="center small">
+              アカウントをお持ちでない方は <a href="#/signup">新規登録（無料）</a>
+            </p>
+          )}
         </>
       )}
+    </AuthShell>
+  )
+}
+
+/** 初回設定: 管理者アカウントの作成 → 2段階認証（任意） */
+export function Setup() {
+  const { me, setMe, setup, finishSetup, refresh } = useSession()
+  const [form, setForm] = useState({ code: hashQuery().get('code') ?? '', name: '', email: '', password: '', tenant_name: '' })
+  const [codeFromUrl] = useState(!!form.code)
+  const [confirm, setConfirm] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value })
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (form.password !== confirm) return setError('確認用のパスワードが一致しません')
+    setBusy(true)
+    setError(null)
+    try {
+      setMe(await post<Me>('/auth/setup', form))
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const finish = async () => {
+    await refresh()
+    navigate('/')
+    finishSetup()
+  }
+
+  if (me) {
+    return (
+      <AuthShell title="初回設定 2/2: 2段階認証（推奨）">
+        <TotpEnroll onDone={finish} />
+        <p className="center small">
+          <button type="button" className="btn ghost small" onClick={finish}>あとで設定する</button>
+        </p>
+      </AuthShell>
+    )
+  }
+  return (
+    <AuthShell title="初回設定 1/2: 管理者アカウント">
+      <form onSubmit={submit} className="stack">
+        <ErrorBox error={error} />
+        {setup?.hasData && <p className="info-box">これまでのアプリとデータは、このアカウントに引き継がれます。</p>}
+        {!codeFromUrl && (
+          <label>
+            セットアップコード（現場OSの黒いウィンドウに表示されています）
+            <input value={form.code} onChange={set('code')} required autoComplete="off" spellCheck={false} />
+          </label>
+        )}
+        <label>
+          お名前（表示名）
+          <input value={form.name} onChange={set('name')} required maxLength={100} autoComplete="name" />
+        </label>
+        <label>
+          メールアドレス（ログインに使います）
+          <input type="email" value={form.email} onChange={set('email')} required autoComplete="username" />
+        </label>
+        <label>
+          パスワード（12文字以上）
+          <input type="password" value={form.password} onChange={set('password')} required minLength={12} autoComplete="new-password" />
+        </label>
+        <label>
+          パスワード（確認）
+          <input type="password" value={confirm} onChange={(e) => setConfirm(e.target.value)} required autoComplete="new-password" />
+        </label>
+        {!setup?.hasData && (
+          <label>
+            組織名（任意）
+            <input value={form.tenant_name} onChange={set('tenant_name')} maxLength={100} placeholder="例: 株式会社サンプル" />
+          </label>
+        )}
+        <button className="btn primary block" disabled={busy}>{busy ? '作成中…' : '作成して次へ'}</button>
+      </form>
     </AuthShell>
   )
 }

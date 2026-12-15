@@ -278,6 +278,10 @@ pub async fn signup(State(st): State<AppState>, peer: ConnectInfo<SocketAddr>, h
     if !st.config.allow_signup && invite.is_none() {
         return Err(AppError::Forbidden("現在、新規登録は招待制です".into()));
     }
+    // 初回設定より先に招待で登録されると、ログインなし時代のデータを引き継げなくなる
+    if setup_required(&st).await? {
+        return Err(AppError::Forbidden("先に管理者の初回設定を完了してください".into()));
+    }
     let email = validate_email(&r.email)?;
     validate_password(&r.password)?;
     let name = validate_name(&r.name, "表示名")?;
@@ -352,11 +356,146 @@ pub async fn signup(State(st): State<AppState>, peer: ConnectInfo<SocketAddr>, h
             tracing::error!("failed to create tenant db for {tid}: {e:?}");
         }
     }
+    note_new_account(&st).await;
     if let Some(vt) = verify_token {
         spawn_verification_mail(&st, email_for_verify, vt);
         return Ok(Json(json!({"verify_required": true})).into_response());
     }
     session_response(&st, uid, session_token.expect("non-verification signup must create a session")).await
+}
+
+/// ログインなしモードのローカルユーザーを除いたアカウント数
+pub async fn count_accounts(store: &crate::db::Store) -> AppResult<i64> {
+    store.control.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM users WHERE email <> ?1", [LOCAL_USER_EMAIL], |r| r.get(0))?)).await
+}
+
+/// アカウントを作った後に呼ぶ（2人目からは「このPCを1人で使う構成」の緩和をやめる）
+async fn note_new_account(st: &AppState) {
+    if !matches!(count_accounts(&st.store).await, Ok(n) if n <= 1) {
+        st.multi_user.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 初回設定（管理者アカウントの作成）がまだか。自由登録を許可した構成では使わない
+async fn setup_required(st: &AppState) -> AppResult<bool> {
+    Ok(st.config.auth_mode == "password" && !st.config.allow_signup && count_accounts(&st.store).await? == 0)
+}
+
+#[derive(Deserialize)]
+pub struct SetupReq {
+    code: String,
+    email: String,
+    password: String,
+    name: String,
+    #[serde(default)]
+    tenant_name: String,
+}
+
+/// 初回設定: 最初の管理者アカウントを作る。ログインなしモードのデータがあれば、そのユーザーをこのアカウントに変えて引き継ぐ
+pub async fn setup(State(st): State<AppState>, peer: ConnectInfo<SocketAddr>, headers: HeaderMap, Json(r): Json<SetupReq>) -> AppResult<Response> {
+    st.rate.check(
+        &format!("setup:ip:{}", crate::rate_limit::client_ip(peer.0.ip(), &headers, st.config.trust_proxy)),
+        20,
+        Duration::from_secs(600),
+    )?;
+    if !setup_required(&st).await? {
+        return Err(AppError::Conflict("初回設定は完了しています。ログインしてください".into()));
+    }
+    if st.setup_code.is_empty() || sha256_hex(r.code.trim()) != sha256_hex(&st.setup_code) {
+        return Err(AppError::Forbidden("セットアップコードが違います。現場OSの黒いウィンドウ（サーバーのログ）に表示されたコードを入力してください".into()));
+    }
+    let email = validate_email(&r.email)?;
+    validate_password(&r.password)?;
+    if r.password.chars().count() < 12 {
+        return Err(bad("管理者のパスワードは12文字以上にしてください"));
+    }
+    let local_part = email.split('@').next().unwrap_or_default();
+    if local_part.len() >= 4 && r.password.to_lowercase().contains(local_part) {
+        return Err(bad("パスワードにメールアドレスの一部を含めないでください"));
+    }
+    let name = validate_name(&r.name, "表示名")?;
+    let tenant_name = match r.tenant_name.trim() {
+        "" => format!("{name}の組織"),
+        t => validate_name(t, "組織名")?,
+    };
+    let hash = hash_password(r.password).await?;
+    let ua = ua_from(&headers);
+    let (uid, token, created_tid) = st
+        .store
+        .control
+        .call(move |c| {
+            let tx = c.transaction()?;
+            // 同時に2つ送られても、作れる管理者は1人だけ
+            if tx.query_row("SELECT COUNT(*) FROM users WHERE email <> ?1", [LOCAL_USER_EMAIL], |r| r.get::<_, i64>(0))? > 0 {
+                return Err(AppError::Conflict("初回設定は完了しています。ログインしてください".into()));
+            }
+            let local: Option<String> = tx.query_row("SELECT id FROM users WHERE email = ?1", [LOCAL_USER_EMAIL], |r| r.get(0)).optional()?;
+            let uid = match local {
+                Some(u) => {
+                    tx.execute("UPDATE users SET email = ?1, name = ?2, password_hash = ?3 WHERE id = ?4", params![email, name, hash, u])?;
+                    tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&u])?;
+                    u
+                }
+                None => {
+                    let u = new_id();
+                    tx.execute(
+                        "INSERT INTO users (id, email, name, password_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![u, email, name, hash, now()],
+                    )?;
+                    u
+                }
+            };
+            let created_tid = ensure_tenant_tx(&tx, &uid, &tenant_name)?;
+            let token = create_session(&tx, &uid, ua.as_deref())?;
+            tx.commit()?;
+            Ok((uid, token, created_tid))
+        })
+        .await?;
+    if let Some(tid) = created_tid {
+        if let Err(e) = st.store.create_tenant_db(&tid) {
+            tracing::error!("failed to create tenant db for {tid}: {e:?}");
+        }
+    }
+    audit_user_tenants(&st, &uid, "auth.setup", "", json!({})).await;
+    session_response(&st, uid, token).await
+}
+
+/// どの組織にも入っていなければ、本人がオーナーの組織を作ってその ID を返す
+fn ensure_tenant_tx(c: &Connection, uid: &str, name: &str) -> AppResult<Option<String>> {
+    if c.query_row("SELECT COUNT(*) FROM memberships WHERE user_id = ?1", [uid], |r| r.get::<_, i64>(0))? > 0 {
+        return Ok(None);
+    }
+    let tid = new_id();
+    c.execute("INSERT INTO tenants (id, name, created_at) VALUES (?1, ?2, ?3)", params![tid, name, now()])?;
+    c.execute("INSERT INTO memberships (tenant_id, user_id, role, created_at) VALUES (?1, ?2, 'owner', ?3)", params![tid, uid, now()])?;
+    Ok(Some(tid))
+}
+
+/// `genba-os reset-password` の本体: 仮パスワードを設定し、2段階認証・セッション・未使用の再設定リンクを無効にする
+pub async fn issue_temporary_password(store: &crate::db::Store, email: &str) -> AppResult<String> {
+    let email = validate_email(email)?;
+    let pw = random_token()[..20].to_string();
+    let hash = hash_password(pw.clone()).await?;
+    store
+        .control
+        .call(move |c| {
+            let tx = c.transaction()?;
+            let uid: String = tx
+                .query_row("SELECT id FROM users WHERE email = ?1 AND email <> ?2", [email.as_str(), LOCAL_USER_EMAIL], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| bad("このメールアドレスのアカウントはありません"))?;
+            tx.execute(
+                "UPDATE users SET password_hash = ?1, totp_enabled = 0, totp_secret = NULL, totp_last_step = NULL WHERE id = ?2",
+                params![hash, uid],
+            )?;
+            for t in ["totp_recovery_codes", "sessions", "password_resets"] {
+                tx.execute(&format!("DELETE FROM {t} WHERE user_id = ?1"), [&uid])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+    Ok(pw)
 }
 
 #[derive(Deserialize)]
@@ -505,18 +644,7 @@ async fn local_session(st: &AppState, user_agent: Option<String>) -> AppResult<(
                     u
                 }
             };
-            let tenants: i64 =
-                tx.query_row("SELECT COUNT(*) FROM memberships WHERE user_id = ?1", [&uid], |r| r.get(0))?;
-            let mut created_tid: Option<String> = None;
-            if tenants == 0 {
-                let tid = new_id();
-                created_tid = Some(tid.clone());
-                tx.execute("INSERT INTO tenants (id, name, created_at) VALUES (?1, 'マイ組織', ?2)", params![tid, now()])?;
-                tx.execute(
-                    "INSERT INTO memberships (tenant_id, user_id, role, created_at) VALUES (?1, ?2, 'owner', ?3)",
-                    params![tid, uid, now()],
-                )?;
-            }
+            let created_tid = ensure_tenant_tx(&tx, &uid, "マイ組織")?;
             let token = create_session(&tx, &uid, user_agent.as_deref())?;
             tx.commit()?;
             Ok((uid, token, created_tid))
@@ -669,8 +797,12 @@ pub async fn accept_invite(State(st): State<AppState>, user: CurrentUser, Path(t
 }
 
 /// 画面が必要とする公開設定
-pub async fn public_config(State(st): State<AppState>) -> Json<Value> {
-    Json(json!({"allow_signup": st.config.allow_signup, "mail_enabled": st.config.mail_mode != "off", "auth_mode": st.config.auth_mode, "oidc": {"enabled": st.config.oidc_enabled(), "name": st.config.oidc_name}}))
+pub async fn public_config(State(st): State<AppState>) -> AppResult<Json<Value>> {
+    let setup = setup_required(&st).await?;
+    // 初回設定の画面で「これまでのデータを引き継ぐ」と案内するため
+    let has_data = setup
+        && st.store.control.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM memberships", [], |r| r.get::<_, i64>(0))?)).await? > 0;
+    Ok(Json(json!({"setup_required": setup, "setup_has_data": has_data, "allow_signup": st.config.allow_signup, "mail_enabled": st.config.mail_mode != "off", "auth_mode": st.config.auth_mode, "oidc": {"enabled": st.config.oidc_enabled(), "name": st.config.oidc_name}})))
 }
 
 #[derive(Deserialize)]
@@ -682,7 +814,7 @@ pub struct ForgotReq {
 pub async fn forgot_password(State(st): State<AppState>, peer: ConnectInfo<SocketAddr>, headers: HeaderMap, Json(r): Json<ForgotReq>) -> AppResult<Json<Value>> {
     require_password_mode(&st)?;
     if st.config.mail_mode == "off" {
-        return Err(bad("メール送信が設定されていないため、パスワードを再設定できません。管理者に連絡してください"));
+        return Err(bad("メール送信が設定されていないため、パスワードを再設定できません。サーバーを管理している人が「genba-os reset-password メールアドレス」で仮パスワードを発行できます"));
     }
     st.rate.check(
         &format!("forgot:ip:{}", crate::rate_limit::client_ip(peer.0.ip(), &headers, st.config.trust_proxy)),
@@ -1219,6 +1351,10 @@ async fn oidc_callback_inner(st: &AppState, headers: &HeaderMap, q: &OidcCallbac
             if !st.config.oidc_auto_create {
                 return Err("not_found");
             }
+            // 初回設定より先に作ると、ログインなし時代のデータを引き継げなくなる
+            if setup_required(st).await.map_err(|_| "internal")? {
+                return Err("setup");
+            }
             // 自動作成: サインアップと同じく本人専用の組織を作る（パスワードは使えない値にし、SSO 専用にする）
             let display_name = claims["name"]
                 .as_str()
@@ -1270,6 +1406,7 @@ async fn oidc_callback_inner(st: &AppState, headers: &HeaderMap, q: &OidcCallbac
                     tracing::error!("failed to create tenant db for {tid}: {e:?}");
                 }
             }
+            note_new_account(st).await;
             (resolved_uid, totp_enabled)
         }
     };
@@ -1400,7 +1537,17 @@ pub async fn totp_setup(State(st): State<AppState>, user: CurrentUser) -> AppRes
     let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
     let label = format!("{}:{}", enc("現場OS"), enc(&user.email));
     let uri = format!("otpauth://totp/{label}?secret={secret}&issuer={}&digits=6&period=30", enc("現場OS"));
-    Ok(Json(json!({"secret": secret, "otpauth_uri": uri, "uri": uri})))
+    // 認証アプリで読み取る QR コード（SVG の path。1マス = 1単位）
+    let qr = qrcodegen::QrCode::encode_text(&uri, qrcodegen::QrCodeEcc::Medium).map_err(|e| AppError::Internal(format!("qr: {e}")))?;
+    let mut path = String::new();
+    for y in 0..qr.size() {
+        for x in 0..qr.size() {
+            if qr.get_module(x, y) {
+                path.push_str(&format!("M{x} {y}h1v1h-1z"));
+            }
+        }
+    }
+    Ok(Json(json!({"secret": secret, "otpauth_uri": uri, "uri": uri, "qr": {"size": qr.size(), "path": path}})))
 }
 
 #[derive(Deserialize)]

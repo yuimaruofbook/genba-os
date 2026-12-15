@@ -34,6 +34,7 @@ pub fn router(password_auth: bool) -> Router<AppState> {
     let mut r = Router::new().route("/health", get(|| async { "ok" })).route("/ready", get(ready));
     if password_auth {
         r = r
+            .route("/auth/setup", post(account::setup))
             .route("/auth/signup", post(account::signup))
             .route("/auth/login", post(account::login))
             .route("/auth/forgot", post(account::forgot_password))

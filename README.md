@@ -13,7 +13,7 @@
 ### Windows（10 / 11、64ビット）
 
 1. [最新リリース](https://github.com/yuimaruofbook/genba-os/releases/latest)から **`genba-os-setup-windows-x64.exe`** をダウンロードして実行します。管理者権限は不要です。
-2. スタートメニューの「現場OS」から起動すると、ブラウザで開きます。ログインは不要です。
+2. スタートメニューの「現場OS」から起動すると、ブラウザで[初回設定](#初回設定とログイン)が開きます。
 
 黒いウィンドウが現場OSの本体です。閉じると終了します。
 
@@ -32,6 +32,25 @@ curl -fsSL https://raw.githubusercontent.com/yuimaruofbook/genba-os/main/install
 ### 更新
 
 Windows は新しいインストーラーを、macOS / Linux は同じコマンドをもう一度実行します。起動中の現場OSは自動で終了し、データはそのまま引き継がれます。更新後のデータは古いバージョンでは開けないので、先に[バックアップ](#バックアップ)を取ってください。
+
+## 初回設定とログイン
+
+初めて起動すると、次の順に設定します。
+
+1. **管理者アカウントを作る**: メールアドレスと12文字以上のパスワードを決めます。セットアップコードを聞かれたら、黒いウィンドウに表示されたものを入力します。
+2. **2段階認証を設定する（推奨）**: 認証アプリで QR コードを読み取り、リカバリコードを保管します。
+
+設定が終わるとログインが必須になり、新しいメンバーは管理者の招待リンクからだけ参加できます。以前ログインなしで使っていたデータは、最初に作った管理者アカウントに引き継がれます。
+
+**パスワードや2段階認証をなくしたとき**は、現場OSが入っているPCで仮パスワードを発行できます。2段階認証も解除されます。
+
+```powershell
+cd "$env:LOCALAPPDATA\Programs\GenbaOS"; .\genba-os.exe reset-password you@example.com
+```
+
+macOS / Linux では `genba-os reset-password you@example.com` を実行します。
+
+ログインは現場OSの画面と API を守るもので、保存されたファイル自体は暗号化しません（連携先のパスワードや API キーは暗号化します）。PCの盗難に備えるなら、BitLocker や FileVault も有効にしてください。
 
 ## アンインストール
 
@@ -62,7 +81,7 @@ Windows は新しいインストーラーを、macOS / Linux は同じコマン�
 - **外部連携**: Chatwork・LINE・Slack・Teams・kintone・Backlog・freee・Notion など（[ガイド](docs/integrations.md)）
 - **AI**: 説明文からのアプリ設計、自然文での検索、アシスタント。OpenAI 互換・Claude・ローカルの Ollama を選べます
 - **開発者向け**: REST API、OpenAPI 3.1、Webhook、MCP サーバー
-- **チーム利用**: メール＋パスワード、2段階認証、OIDC SSO、監査ログ
+- **チーム利用**: 招待制のログイン、2段階認証、OIDC SSO、監査ログ
 
 10万レコードでも一覧・検索は約2〜11msです（[計測条件と他製品との比較](docs/benchmark.md)）。すべての機能は[機能一覧](docs/features.md)にあります。
 
@@ -70,7 +89,7 @@ Windows は新しいインストーラーを、macOS / Linux は同じコマン�
 
 ## チームで使う
 
-初期設定はログインなしで、このPCからしか使えません。ネットワークに公開するときは `GENBA_AUTH=password` を設定し、HTTPS のリバースプロキシの背後に置いてください。
+初期設定ではこのPCからしか開けません。ネットワークに公開するときは HTTPS のリバースプロキシの背後に置き、`GENBA_PUBLIC_URL` を設定してください。
 
 - [本番運用チェックリスト](docs/operations.md)
 - [設定（環境変数）](docs/configuration.md)

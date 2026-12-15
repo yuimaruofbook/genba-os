@@ -123,7 +123,7 @@ HTTP リクエストのステップでは `{{secrets.名前}}` も使える（�
 画面: サイドバー「API・連携」。接続用のコマンド・設定ファイルを生成できる。
 
 - エンドポイント: `http://<サーバー>/api/mcp`（Streamable HTTP, JSON-RPC 2.0, プロトコル 2025-06-18 / 2025-03-26 / 2024-11-05）
-- 認証: `Authorization: Bearer gos_...`（API トークン）。ログインなしモードでは、このPCからはトークンなしで接続できる
+- 認証: `Authorization: Bearer gos_...`（API トークン）。`GENBA_AUTH=none` のときだけ、このPCからトークンなしで接続できる
 - 別のサイトからブラウザ経由で呼ばれないよう、Origin と Content-Type を検証する
 
 ```powershell

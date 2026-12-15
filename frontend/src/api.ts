@@ -47,7 +47,8 @@ export async function api<T = any>(method: string, path: string, body?: unknown,
     } catch {
       /* ignore */
     }
-    if (res.status === 401 && onUnauthorized && !path.startsWith('/auth/')) onUnauthorized()
+    // GET /me の 401 は「未ログイン」の答えなので、取り直すと無限に繰り返す
+    if (res.status === 401 && onUnauthorized && !path.startsWith('/auth/') && !(method === 'GET' && path === '/me')) onUnauthorized()
     throw new ApiError(res.status, data.message ?? `エラーが発生しました (${res.status})`, data.fields, data.error)
   }
   return res.json()

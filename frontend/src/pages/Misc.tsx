@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { del, errorMessage, get, patch, post, put } from '../api'
+import { TotpEnroll } from '../components/TotpEnroll'
 import { Empty, ErrorBox, Loading } from '../components/ui'
 import { fmtDateTime, fmtRelative } from '../format'
 import { confirmDialog, toast } from '../feedback'
@@ -92,9 +93,6 @@ export function Account() {
   const [tokenExpiry, setTokenExpiry] = useState('90')
   const [tokenScope, setTokenScope] = useState('write')
   const [newToken, setNewToken] = useState<string | null>(null)
-  const [totpSetup, setTotpSetup] = useState<{ secret: string; otpauth_uri: string } | null>(null)
-  const [totpCode, setTotpCode] = useState('')
-  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null)
   const [disablePw, setDisablePw] = useState('')
   const [disableCode, setDisableCode] = useState('')
   const [sessions, setSessions] = useState<any[] | null>(null)
@@ -181,15 +179,7 @@ export function Account() {
       {!noLogin && (
       <section className="panel stack">
         <h2>2段階認証</h2>
-        {recoveryCodes ? (
-          <div className="ok-box stack tight">
-            <b>リカバリコード（この画面でだけ表示されます。安全な場所に保管してください）</b>
-            {recoveryCodes.map((c) => <code key={c} className="break">{c}</code>)}
-            <div>
-              <button className="btn small" onClick={() => setRecoveryCodes(null)}>閉じる</button>
-            </div>
-          </div>
-        ) : me?.user.totp_enabled ? (
+        {me?.user.totp_enabled ? (
           <>
             <p className="small">2段階認証は有効です。ログイン時に認証コード（またはリカバリコード）が必要です。</p>
             {!noPw && (
@@ -219,52 +209,8 @@ export function Account() {
               </button>
             </div>
           </>
-        ) : totpSetup ? (
-          <>
-            <p className="small">認証アプリ（Google Authenticator など）に次のシークレットを登録してください。</p>
-            <label>
-              シークレット
-              <code className="break">{totpSetup.secret}</code>
-            </label>
-            <label>
-              otpauth URI
-              <code className="break">{totpSetup.otpauth_uri}</code>
-            </label>
-            <label>
-              認証コード
-              <input autoComplete="one-time-code" value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="123456" />
-            </label>
-            <div className="row">
-              <button
-                className="btn primary"
-                disabled={!totpCode}
-                onClick={() =>
-                  run(async () => {
-                    const r = await post('/me/totp/enable', { code: totpCode })
-                    setRecoveryCodes(r.recovery_codes ?? null)
-                    setTotpSetup(null)
-                    setTotpCode('')
-                    await refresh()
-                  }, '2段階認証を有効化しました')
-                }
-              >
-                有効化
-              </button>
-              <button className="btn ghost" onClick={() => { setTotpSetup(null); setTotpCode('') }}>キャンセル</button>
-            </div>
-          </>
         ) : (
-          <>
-            <p className="small muted">ログイン時にパスワードに加えて認証アプリの6桁コードを求めることで、アカウントを保護します。</p>
-            <div>
-              <button
-                className="btn"
-                onClick={() => run(async () => setTotpSetup(await post('/me/totp/setup')), 'セットアップ情報を表示しました')}
-              >
-                セットアップを開始
-              </button>
-            </div>
-          </>
+          <TotpEnroll onDone={refresh} />
         )}
       </section>
       )}

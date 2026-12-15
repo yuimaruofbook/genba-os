@@ -9,6 +9,9 @@ interface SessionCtx {
   offline: boolean
   /** ログインなしモードか（ログイン画面・ログアウト・パスワード変更を出さない） */
   noLogin: boolean
+  /** 初回設定（管理者アカウントの作成）がまだか */
+  setup: { hasData: boolean } | null
+  finishSetup: () => void
   setMe: (m: Me | null) => void
   refresh: () => Promise<void>
 }
@@ -19,6 +22,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [me, setMeState] = useState<Me | null>(null)
   const [loading, setLoading] = useState(true)
   const [offline, setOffline] = useState(false)
+  const [setup, setSetup] = useState<{ hasData: boolean } | null>(null)
+  const finishSetup = useCallback(() => setSetup(null), [])
   const setMe = useCallback((m: Me | null) => {
     if (m?.csrf) setCsrf(m.csrf)
     setMeState(m)
@@ -29,8 +34,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setMe(await get<Me>('/me'))
       setOffline(false)
     } catch (e) {
+      let unauthorized = e instanceof ApiError && e.status === 401
+      if (unauthorized) {
+        try {
+          const c = await get('/config')
+          setSetup(c.setup_required ? { hasData: !!c.setup_has_data } : null)
+        } catch {
+          unauthorized = false
+        }
+      }
       setMe(null)
-      setOffline(!(e instanceof ApiError && e.status === 401))
+      setOffline(!unauthorized)
     } finally {
       setLoading(false)
     }
@@ -43,7 +57,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     refresh()
   }, [refresh])
   const noLogin = me?.auth_mode === 'none'
-  return <Ctx.Provider value={{ me, loading, offline, noLogin, setMe, refresh }}>{children}</Ctx.Provider>
+  return <Ctx.Provider value={{ me, loading, offline, noLogin, setup, finishSetup, setMe, refresh }}>{children}</Ctx.Provider>
 }
 
 export const useSession = () => useContext(Ctx)

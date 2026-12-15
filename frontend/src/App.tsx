@@ -19,6 +19,7 @@ const AppNew = lazy(() => import('./pages/AppNew').then((m) => ({ default: m.App
 const ForgotPassword = lazy(() => import('./pages/Auth').then((m) => ({ default: m.ForgotPassword })))
 const Login = lazy(() => import('./pages/Auth').then((m) => ({ default: m.Login })))
 const ResetPassword = lazy(() => import('./pages/Auth').then((m) => ({ default: m.ResetPassword })))
+const Setup = lazy(() => import('./pages/Auth').then((m) => ({ default: m.Setup })))
 const Signup = lazy(() => import('./pages/Auth').then((m) => ({ default: m.Signup })))
 const VerifyEmail = lazy(() => import('./pages/Auth').then((m) => ({ default: m.VerifyEmail })))
 const Home = lazy(() => import('./pages/Home').then((m) => ({ default: m.Home })))
@@ -45,12 +46,13 @@ export default function App() {
 }
 
 function Routes() {
-  const { me, loading, offline, noLogin, refresh } = useSession()
+  const { me, loading, offline, noLogin, setup, refresh } = useSession()
   const { path, query } = useRoute()
 
   const invite = match('/invite/:token', path)
   if (loading) return <Loading />
   if (offline && !me) return <Offline onRetry={refresh} />
+  if (setup) return <Setup />
   if (invite) return <Signup invite={invite.token} />
   const reset = match('/reset/:token', path)
   const verify = match('/verify/:token', path)

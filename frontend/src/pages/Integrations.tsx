@@ -315,7 +315,7 @@ export function Integrations() {
         </div>
         {!catalog.stdio_allowed && (
           <p className="help">
-            このサーバーでは「コマンド起動型」の MCP サーバー（kintone・freee・Backlog などの公式 MCP）は無効です。サーバー管理者が <code>GENBA_MCP_ALLOW_STDIO=true</code> を設定すると使えます。
+            このサーバーでは「コマンド起動型」の MCP サーバー（kintone・freee・Backlog などの公式 MCP）は無効です。サーバー管理者が <code>GENBA_MCP_ALLOW_STDIO=true</code> を設定すると使えます（このPCを1人で使っている間は、設定なしで使えます）。
           </p>
         )}
         {catalog.categories

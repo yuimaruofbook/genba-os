@@ -775,8 +775,8 @@ fn post_transform(kind: &str, params: &Map<String, Value>, body: &Value) -> Resu
 }
 
 fn allow_private(st: &AppState) -> bool {
-    // ログインなしモード（このPC専用）では、社内システムや同じ PC の MCP サーバーにも接続できる
-    st.config.webhook_allow_private || st.config.auth_mode == "none"
+    // このPCを1人で使う構成では、社内システムや同じ PC の MCP サーバーにも接続できる
+    st.config.webhook_allow_private || st.single_user_local()
 }
 
 /// テナントが起動コマンドを自由に指定できる汎用 stdio MCP か（カタログ定義のコマンドは対象外）
@@ -785,8 +785,8 @@ fn is_custom_stdio(e: &Value) -> bool {
 }
 
 fn custom_stdio_allowed(st: &AppState) -> bool {
-    // ログインなしモードでは従来どおり許可。パスワード認証時は管理者が両方の明示許可を設定した場合のみ
-    st.config.auth_mode != "password" || (st.config.mcp_allow_stdio && st.config.mcp_allow_custom_command)
+    // このPCを1人で使う構成では許可。それ以外はサーバー管理者が両方の明示許可を設定した場合のみ
+    st.single_user_local() || (st.stdio_allowed() && st.config.mcp_allow_custom_command)
 }
 
 /// SSRF 対策済みの HTTP クライアント（名前解決した IP を検査して固定し、リダイレクトは追わない）
@@ -960,7 +960,7 @@ fn transport(st: &AppState, e: &Value, conn: &Conn) -> Result<Transport, String>
             Ok(Transport::Http { url, headers })
         }
         Some("stdio") => {
-            if !st.config.mcp_allow_stdio {
+            if !st.stdio_allowed() {
                 return Err("このサーバーではコマンド起動型（stdio）の MCP は無効です。管理者が GENBA_MCP_ALLOW_STDIO=true を設定すると使えます".into());
             }
             if is_custom_stdio(e) && !custom_stdio_allowed(st) {
@@ -1362,7 +1362,7 @@ pub async fn catalog_api(State(st): State<AppState>, _ctx: TenantCtx) -> AppResu
     Ok(Json(json!({
         "categories": CATEGORIES.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>(),
         "connectors": catalog(),
-        "stdio_allowed": st.config.mcp_allow_stdio,
+        "stdio_allowed": st.stdio_allowed(),
         "private_allowed": allow_private(&st),
     })))
 }
@@ -1398,7 +1398,7 @@ fn validate_input(st: &AppState, r: &ConnInput, secrets: &Map<String, Value>) ->
         return Err("名前を1〜100文字で入力してください".into());
     }
     let e = entry(&r.connector).ok_or("連携先の種類が不正です")?;
-    if e["transport"] == "stdio" && !st.config.mcp_allow_stdio {
+    if e["transport"] == "stdio" && !st.stdio_allowed() {
         return Err("このサーバーではコマンド起動型（stdio）の MCP は無効です（GENBA_MCP_ALLOW_STDIO=true で有効化）".into());
     }
     if e["transport"] == "stdio" && is_custom_stdio(e) && !custom_stdio_allowed(st) {

@@ -24,7 +24,10 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Instant,
 };
 
@@ -51,8 +54,10 @@ pub struct Config {
     /// 起動時にブラウザを開く
     pub open_browser: bool,
     pub allow_signup: bool,
+    /// このPCからしか使えない構成か（ループバック待ち受け・公開URLなし・自由登録なし）
+    pub local_only: bool,
+    /// password: メールアドレス＋パスワードでログイン（既定。初回は管理者アカウントを作る初回設定から始まる）
     /// none: ログインなし（ローカル利用。初回アクセスで自動的にローカルユーザーとして入る）
-    /// password: メールアドレス＋パスワードでログイン
     pub auth_mode: String,
     pub max_upload_bytes: usize,
     pub db_readers: usize,
@@ -69,8 +74,8 @@ pub struct Config {
     /// 自己ホスト時に社内ネットワーク宛ての Webhook を許可する
     pub webhook_allow_private: bool,
     /// 外部 MCP サーバーをこの PC のコマンドとして起動（stdio）してよいか。
-    /// 既定はログインなしモード（このPC専用）のときだけ許可。サーバー運用では GENBA_MCP_ALLOW_STDIO=true で明示的に許可する
-    pub mcp_allow_stdio: bool,
+    /// 未指定なら Inner::single_user_local のときだけ許可。サーバー運用では GENBA_MCP_ALLOW_STDIO=true で明示的に許可する
+    pub mcp_allow_stdio: Option<bool>,
     /// パスワード認証時にテナントが自由なコマンドを指定するstdio MCPを許可するか（GENBA_MCP_ALLOW_CUSTOM_COMMAND）
     pub mcp_allow_custom_command: bool,
     /// GENBA_RATE_LIMIT=off でレート制限を無効化（既定は有効）
@@ -126,9 +131,9 @@ impl Config {
             }
         };
         let auth_mode = match env("GENBA_AUTH").as_deref() {
-            None | Some("none") => "none".to_string(),
-            Some("password") => "password".to_string(),
-            Some(other) => bad_env("GENBA_AUTH", other, "none または password"),
+            None | Some("password") => "password".to_string(),
+            Some("none") => "none".to_string(),
+            Some(other) => bad_env("GENBA_AUTH", other, "password または none"),
         };
         let mail_mode = match env("GENBA_MAIL").as_deref() {
             None => "off".to_string(),
@@ -204,7 +209,9 @@ impl Config {
         if oidc_trust_email && oidc_allowed_domains.is_empty() {
             bad_env("GENBA_OIDC_TRUST_EMAIL", "true", "GENBA_OIDC_ALLOWED_DOMAINS も指定する（自組織のドメインに限定するため）");
         }
+        let allow_signup = truthy(env("GENBA_ALLOW_SIGNUP"), false);
         Config {
+            local_only: bind.ip().is_loopback() && !allow_signup && (public_url.is_empty() || is_loopback_url(&public_url)),
             data_dir: env("GENBA_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("./data")),
             bind,
             bind_explicit: env("GENBA_BIND").is_some(),
@@ -213,7 +220,7 @@ impl Config {
             // GENBA_SECURE_COOKIE 未指定時は、公開URLが https なら Secure を既定で付ける
             secure_cookie: truthy(env("GENBA_SECURE_COOKIE"), public_url.starts_with("https://")),
             static_dir: env("GENBA_STATIC_DIR").map(PathBuf::from),
-            allow_signup: truthy(env("GENBA_ALLOW_SIGNUP"), true),
+            allow_signup,
             auth_mode: auth_mode.clone(),
             max_upload_bytes: num_env("GENBA_MAX_UPLOAD_MB", 10) * 1024 * 1024,
             db_readers: num_env(
@@ -229,7 +236,7 @@ impl Config {
             mail_from: env("GENBA_MAIL_FROM").unwrap_or_else(|| "現場OS <noreply@example.com>".into()),
             verify_email,
             webhook_allow_private: truthy(env("GENBA_WEBHOOK_ALLOW_PRIVATE"), false),
-            mcp_allow_stdio: truthy(env("GENBA_MCP_ALLOW_STDIO"), auth_mode != "password"),
+            mcp_allow_stdio: env("GENBA_MCP_ALLOW_STDIO").map(|v| truthy(Some(v), false)),
             mcp_allow_custom_command: truthy(env("GENBA_MCP_ALLOW_CUSTOM_COMMAND"), false),
             rate_limit_enabled: match env("GENBA_RATE_LIMIT").as_deref() {
                 None | Some("on" | "true" | "1") => true,
@@ -266,6 +273,20 @@ pub struct Inner {
     pub oidc_flows: Mutex<HashMap<String, OidcFlow>>,
     /// SSO ログイン後の TOTP 保留（pending ハッシュ -> ユーザー）
     pub oidc_pending: Mutex<HashMap<String, OidcPending>>,
+    /// 初回設定に必要なコード（起動ごとに生成。ブラウザを自動で開くときは URL に含める）
+    pub setup_code: String,
+    /// ローカルユーザー以外のアカウントが2つ以上あるか（起動時に数え、アカウント作成時に立てる）
+    pub multi_user: AtomicBool,
+}
+
+impl Inner {
+    /// 使う人がこのPCの持ち主だけの構成か。このときだけ、同じPCの Ollama や MCP コマンドを明示設定なしで許可する
+    pub fn single_user_local(&self) -> bool {
+        self.config.auth_mode == "none" || (self.config.local_only && !self.multi_user.load(Ordering::Relaxed))
+    }
+    pub fn stdio_allowed(&self) -> bool {
+        self.config.mcp_allow_stdio.unwrap_or_else(|| self.single_user_local())
+    }
 }
 
 #[derive(Clone)]
@@ -286,29 +307,34 @@ async fn main() {
 
     let mut config = Config::from_env();
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => {}
+        ["reset-password", email] => return reset_password(&config, email).await,
+        _ => {
+            eprintln!("使い方:\n  genba-os                              起動\n  genba-os reset-password <メールアドレス>  仮パスワードを発行し、2段階認証を解除する");
+            std::process::exit(2);
+        }
+    }
+
     // ログインなしのまま外部ネットワークに公開しない（誰でも全データを操作できてしまうため）
     let allow_insecure_no_auth = std::env::var("GENBA_ALLOW_INSECURE_NO_AUTH").as_deref() == Ok("true");
     if config.auth_mode == "none" && !config.bind.ip().is_loopback() && !allow_insecure_no_auth {
         eprintln!(
-            "ログインなしモード（GENBA_AUTH 未指定）では {} で公開できません。\n\
+            "ログインなしモード（GENBA_AUTH=none）では {} で公開できません。\n\
              このPCだけで使う場合は GENBA_BIND を 127.0.0.1 にしてください。\n\
-             ネットワークに公開する場合は GENBA_AUTH=password を設定してください。",
+             ネットワークに公開する場合は GENBA_AUTH=none を外してください。",
             config.bind
         );
         std::process::exit(1);
     }
     // リバースプロキシ等で GENBA_PUBLIC_URL が非ループバックの場合も、ログインなしでは公開しない
     if config.auth_mode == "none" && !config.public_url.is_empty() && !allow_insecure_no_auth {
-        let loopback = reqwest::Url::parse(&config.public_url)
-            .ok()
-            .and_then(|u| u.host_str().map(String::from))
-            .map(|h| h == "localhost" || h.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false))
-            .unwrap_or(false);
-        if !loopback {
+        if !is_loopback_url(&config.public_url) {
             eprintln!(
                 "ログインなしモード（GENBA_AUTH=none）では GENBA_PUBLIC_URL に非ループバックのホストを指定できません: {}\n\
                  このPCだけで使う場合は GENBA_PUBLIC_URL を 127.0.0.1 または localhost にしてください。\n\
-                 ネットワークに公開する場合は GENBA_AUTH=password を設定してください。",
+                 ネットワークに公開する場合は GENBA_AUTH=none を外してください。",
                 config.public_url
             );
             std::process::exit(1);
@@ -351,6 +377,12 @@ async fn main() {
         config.public_url = local_url.clone();
     }
 
+    // 新しく作るデータフォルダは、本人だけが読めるようにする
+    #[cfg(unix)]
+    if !config.data_dir.exists() {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&config.data_dir);
+    }
     if let Err(e) = secrets::init(&config.data_dir) {
         eprintln!("シークレットの暗号化キーを読み込めませんでした: {e}\nGENBA_SECRET_KEY（base64 または hex の32バイト）を設定するか、{} の secret.key を確認してください。", config.data_dir.display());
         std::process::exit(1);
@@ -364,7 +396,15 @@ async fn main() {
     };
     outbox::MAIL_ENABLED.store(config.mail_mode != "off", std::sync::atomic::Ordering::Relaxed);
     let (kicker, rx) = outbox::channel();
-    let state = AppState(Arc::new(Inner { store, config: config.clone(), login_attempts: Mutex::new(HashMap::new()), kicker, mcp_pool: Default::default(), rate: rate_limit::RateLimiter::new(config.rate_limit_enabled), oidc_discovery: Mutex::new(None), oidc_jwks: Mutex::new(None), oidc_flows: Mutex::new(HashMap::new()), oidc_pending: Mutex::new(HashMap::new()) }));
+    let accounts = match routes::account::count_accounts(&store).await {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("アカウント情報を読み込めませんでした: {e:?}");
+            std::process::exit(1);
+        }
+    };
+    let setup_code = (config.auth_mode == "password" && !config.allow_signup && accounts == 0).then(util::random_token).map(|t| t[..16].to_string());
+    let state = AppState(Arc::new(Inner { setup_code: setup_code.clone().unwrap_or_default(), multi_user: AtomicBool::new(accounts > 1), store, config: config.clone(), login_attempts: Mutex::new(HashMap::new()), kicker, mcp_pool: Default::default(), rate: rate_limit::RateLimiter::new(config.rate_limit_enabled), oidc_discovery: Mutex::new(None), oidc_jwks: Mutex::new(None), oidc_flows: Mutex::new(HashMap::new()), oidc_pending: Mutex::new(HashMap::new()) }));
     outbox::spawn_worker(state.clone(), rx);
     automation::spawn_scheduler(state.clone());
     integrations::spawn_pool_sweeper(state.clone());
@@ -443,12 +483,20 @@ async fn main() {
     if config.auth_mode == "none" {
         println!("   ログイン:        なし（このPCからのアクセスのみ）");
     }
+    if let Some(code) = &setup_code {
+        println!("   初回設定: ブラウザで管理者アカウントを作成してください");
+        println!("   セットアップコード: {code}");
+    }
     println!("   終了するには、この画面を閉じるか Ctrl+C");
     println!("  ============================================");
     println!();
     tracing::info!("listening on {addr} (ui: {})", if config.static_dir.is_some() { "disk" } else { "embedded" });
     if config.open_browser {
-        let url = local_url.clone();
+        // # より後ろはサーバーに送られないので、コードはアクセスログやプロキシに残らない
+        let url = match &setup_code {
+            Some(code) => format!("{local_url}/#/setup?code={code}"),
+            None => local_url.clone(),
+        };
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             if let Err(e) = open::that(&url) {
@@ -457,6 +505,34 @@ async fn main() {
         });
     }
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown_signal()).await.expect("server error");
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_string()))
+        .map(|h| h == "localhost" || h.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false))
+        .unwrap_or(false)
+}
+
+/// `genba-os reset-password <email>`: メールを送れない環境で締め出されたときの復旧（データフォルダを読み書きできる人だけが使える）
+async fn reset_password(config: &Config, email: &str) {
+    let fail = |msg: String| -> ! {
+        eprintln!("{msg}");
+        std::process::exit(1);
+    };
+    let dir = std::fs::canonicalize(&config.data_dir).unwrap_or_else(|_| config.data_dir.clone());
+    if !dir.join("control.sqlite3").exists() {
+        fail(format!("{} に現場OSのデータがありません。data のあるフォルダで実行するか、GENBA_DATA_DIR を設定してください。", dir.display()));
+    }
+    if let Err(e) = secrets::init(&config.data_dir) {
+        fail(format!("secret.key を読み込めませんでした: {e}"));
+    }
+    let store = db::Store::open(&config.data_dir, 2, 1).unwrap_or_else(|e| fail(format!("データを開けませんでした: {e:?}")));
+    match routes::account::issue_temporary_password(&store, email).await {
+        Ok(pw) => println!("仮パスワード: {pw}\n2段階認証を解除し、すべての端末をログアウトしました。ログイン後に「アカウント設定」で変更してください。"),
+        Err(e) => fail(format!("パスワードを再設定できませんでした: {e:?}")),
+    }
 }
 
 /// 終了シグナル（Ctrl+C に加えて Unix では SIGTERM）

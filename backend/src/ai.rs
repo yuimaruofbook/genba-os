@@ -72,11 +72,11 @@ async fn post_llm(st: &AppState, s: &AiSettings, body: &Value) -> Result<Value, 
     if s.model.trim().is_empty() {
         return Err("AI のモデル名が設定されていません".into());
     }
-    // Webhook / 外部連携と同じ SSRF 対策。ログインなしモードではローカルの Ollama 等を許可する
-    let allow_private = st.config.webhook_allow_private || st.config.auth_mode == "none";
+    // Webhook / 外部連携と同じ SSRF 対策。このPCを1人で使う構成ではローカルの Ollama 等を許可する
+    let allow_private = st.config.webhook_allow_private || st.single_user_local();
     let url = reqwest::Url::parse(&endpoint(s)).map_err(|e| format!("AI の接続先URLが不正です: {e}"))?;
     if url.scheme() != "https" && !(allow_private && url.scheme() == "http") {
-        return Err("AI の接続先は https:// で始まる必要があります（http:// は GENBA_WEBHOOK_ALLOW_PRIVATE=true かログインなしモードのみ）".into());
+        return Err("AI の接続先は https:// で始まる必要があります（http:// は GENBA_WEBHOOK_ALLOW_PRIVATE=true か、このPCを1人で使う構成のみ）".into());
     }
     let addr = crate::outbox::resolve_safe(&url, allow_private).await.map_err(|e| e.replace("Webhook", "AI への接続"))?;
     let host = url.host_str().unwrap_or_default().to_string();

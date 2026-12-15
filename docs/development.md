@@ -77,7 +77,13 @@ cd backend; cargo test
 cd frontend; npm run typecheck
 ```
 
-API 結合テスト（137項目。Git Bash 等で実行。サーバーは `GENBA_AUTH=password GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true` で起動しておく）:
+初回設定・ログインの結合テスト（サーバーは自動で起動）:
+
+```powershell
+bash tools/smoke-setup.sh ./backend/target/release/genba-os
+```
+
+API 結合テスト（Git Bash 等で実行。サーバーは `GENBA_ALLOW_SIGNUP=true GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true` で起動しておく）:
 
 ```powershell
 bash tools/smoke.sh

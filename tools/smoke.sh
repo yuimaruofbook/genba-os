@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # 現場OS API スモークテスト（bash + curl + jq + node）
 #
-#   起動例:  GENBA_AUTH=password GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true ./backend/target/release/genba-os > server.log 2>&1 &
+#   起動例:  GENBA_ALLOW_SIGNUP=true GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true ./backend/target/release/genba-os > server.log 2>&1 &
 #   実行例:  GENBA_URL=http://127.0.0.1:8080 SERVER_LOG=server.log bash tools/smoke.sh
 #
 # SSO（OIDC）の確認もする場合は、モック IdP を起動して OIDC_MOCK_URL を指定する（自動作成オフを前提）:
 #   node tools/oidc-mock.mjs 18082 &
 #   GENBA_OIDC_ISSUER=http://127.0.0.1:18082 GENBA_OIDC_CLIENT_ID=genba-os-smoke GENBA_OIDC_CLIENT_SECRET=smoke-secret \
-#     GENBA_AUTH=password GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true ./backend/target/release/genba-os > server.log 2>&1 &
+#     GENBA_ALLOW_SIGNUP=true GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true ./backend/target/release/genba-os > server.log 2>&1 &
 #   OIDC_MOCK_URL=http://127.0.0.1:18082 GENBA_URL=http://127.0.0.1:8080 SERVER_LOG=server.log bash tools/smoke.sh
 #
 # 毎回ランダムなメールアドレスで新しい組織を作るので、既存データには影響しない。
@@ -39,7 +39,7 @@ A=$D/a.jar; Bj=$D/b.jar; C=$D/c.jar
 
 # ---------- 認証 ----------
 r=$(req $A "" POST /auth/signup "$(jq -nc --arg e "$MA" --arg p "$PW" '{email:$e,password:$p,name:"Alice",tenant_name:"テスト株式会社"}')")
-if [ "$(st)" == "404" ]; then echo "サーバーをログインあり（GENBA_AUTH=password）で起動してください"; exit 1; fi
+if [ "$(st)" == "404" ] || [ "$(st)" == "403" ]; then echo "サーバーを自由登録あり（GENBA_ALLOW_SIGNUP=true）で起動してください"; exit 1; fi
 check "signup alice" "$(st)" 200
 CA=$(echo "$r" | jq -r .csrf); TA=$(echo "$r" | jq -r '.tenants[0].id'); UA=$(echo "$r" | jq -r .user.id)
 r=$(req $Bj "" POST /auth/signup "$(jq -nc --arg e "$MB" --arg p "$PW" '{email:$e,password:$p,name:"Bob"}')")

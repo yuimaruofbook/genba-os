@@ -40,14 +40,16 @@ jobs:
         working-directory: backend
       - name: Start server
         run: |
-          GENBA_AUTH=password GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true GENBA_DATA_DIR=$RUNNER_TEMP/data \
+          GENBA_ALLOW_SIGNUP=true GENBA_MAIL=log GENBA_WEBHOOK_ALLOW_PRIVATE=true GENBA_DATA_DIR=$RUNNER_TEMP/data \
             ./backend/target/release/genba-os > $RUNNER_TEMP/server.log 2>&1 &
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8080/api/health && break; sleep 1; done
+      - name: First-run setup / login / password recovery test
+        run: bash tools/smoke-setup.sh ./backend/target/release/genba-os
       - name: API smoke test
         run: SERVER_LOG=$RUNNER_TEMP/server.log bash tools/smoke.sh
       - name: Automation / MCP smoke test (no-login mode)
         run: |
-          GENBA_BIND=127.0.0.1:8081 GENBA_WEBHOOK_ALLOW_PRIVATE=true GENBA_DATA_DIR=$RUNNER_TEMP/data2 \
+          GENBA_AUTH=none GENBA_BIND=127.0.0.1:8081 GENBA_WEBHOOK_ALLOW_PRIVATE=true GENBA_DATA_DIR=$RUNNER_TEMP/data2 \
             ./backend/target/release/genba-os > $RUNNER_TEMP/server2.log 2>&1 &
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8081/api/health && break; sleep 1; done
           GENBA_URL=http://127.0.0.1:8081 bash tools/smoke-automation.sh
@@ -58,7 +60,7 @@ jobs:
       - name: App / automation templates check (create every template on a real server)
         run: |
           npm ci --prefix frontend --no-audit --no-fund
-          GENBA_BIND=127.0.0.1:8082 GENBA_DATA_DIR=$RUNNER_TEMP/data3 ./backend/target/release/genba-os > $RUNNER_TEMP/server3.log 2>&1 &
+          GENBA_AUTH=none GENBA_BIND=127.0.0.1:8082 GENBA_DATA_DIR=$RUNNER_TEMP/data3 ./backend/target/release/genba-os > $RUNNER_TEMP/server3.log 2>&1 &
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8082/api/health && break; sleep 1; done
           GENBA_URL=http://127.0.0.1:8082 node tools/check-templates.mjs
       - name: Benchmark (20k records)
