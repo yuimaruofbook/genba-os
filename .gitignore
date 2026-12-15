@@ -6,3 +6,5 @@ frontend/dist/
 *.sqlite3
 *.sqlite3-*
 .env
+THIRD_PARTY_LICENSES.txt
+dist-*/

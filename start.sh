@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 ROOT=$(pwd)
 EXE="$ROOT/backend/target/release/genba-os"
 
-if command -v cargo >/dev/null 2>&1; then
+if [ -f backend/Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
   if [ ! -f frontend/dist/index.html ] || [ -n "$(find frontend/src frontend/index.html frontend/package.json -newer frontend/dist/index.html 2>/dev/null | head -1)" ]; then
     if command -v npm >/dev/null 2>&1; then
       echo "画面をビルドしています..."

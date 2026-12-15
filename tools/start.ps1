@@ -41,7 +41,7 @@ $npm = Get-Command npm -ErrorAction SilentlyContinue
 Write-Host ''
 Write-Host '  現場OS を準備しています...' -ForegroundColor Cyan
 
-if ($cargo) {
+if ($cargo -and (Test-Path (Join-Path $root 'backend\Cargo.toml'))) {
     # 画面（frontend）: ソースが dist より新しい場合だけビルド
     $dist = Join-Path $root 'frontend\dist\index.html'
     $needUi = -not (Test-Path $dist)

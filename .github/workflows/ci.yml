@@ -3,7 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   backend:
@@ -85,18 +89,99 @@ jobs:
       - name: Build server (UI embedded)
         working-directory: backend
         run: cargo build --release
-      - name: Assemble package
+      - name: Third-party licenses
+        run: node tools/third-party-licenses.mjs
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $version = (cargo metadata --manifest-path backend/Cargo.toml --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          & $iscc /Qp "/DAppVersion=$version" installer/genba-os.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Install / update / uninstall test
+        shell: pwsh
+        run: installer/test-windows.ps1 -Setup dist-installer/genba-os-setup-windows-x64.exe
+      - name: Assemble portable package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist-win/tools | Out-Null
-          Copy-Item backend/target/release/genba-os.exe dist-win/
+          Copy-Item backend/target/release/genba-os.exe, LICENSE, THIRD_PARTY_LICENSES.txt dist-win/
           Copy-Item '現場OSを起動.bat', 'デスクトップにショートカットを作成.bat' dist-win/
           Copy-Item tools/start.ps1 dist-win/tools/
-          "genba-os.exe（または 現場OSを起動.bat）をダブルクリックすると、ブラウザで現場OSが開きます。`r`nデータは同じフォルダの data に保存されます。" | Out-File -Encoding utf8 dist-win/はじめにお読みください.txt
+          "genba-os.exe（または 現場OSを起動.bat）をダブルクリックすると、ブラウザで現場OSが開きます。`r`nデータは同じフォルダの data に保存されます。`r`nやめるときは、現場OSを終了してからこのフォルダを削除してください（data も消えます）。" | Out-File -Encoding utf8 dist-win/はじめにお読みください.txt
+          Compress-Archive dist-win/* dist-installer/genba-os-portable-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: genba-os-windows
-          path: dist-win
+          path: dist-installer
+
+  # install.sh が取得する macOS / Linux の配布物
+  package-unix:
+    strategy:
+      matrix:
+        include:
+          # glibc の互換性のため、古めの Ubuntu でビルドする
+          - { os: ubuntu-22.04, name: linux-x64, target: x86_64-unknown-linux-gnu }
+          - { os: macos-latest, name: macos-arm64, target: aarch64-apple-darwin }
+          - { os: macos-latest, name: macos-x64, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+          key: ${{ matrix.target }}
+      - name: Build UI
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: Build server (UI embedded)
+        working-directory: backend
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Assemble package
+        run: |
+          node tools/third-party-licenses.mjs
+          mkdir dist-unix
+          tar -czf dist-unix/genba-os-${{ matrix.name }}.tar.gz LICENSE THIRD_PARTY_LICENSES.txt -C backend/target/${{ matrix.target }}/release genba-os
+      - name: Install / update / uninstall test
+        if: matrix.name != 'macos-x64' # ビルドした Mac は arm64 なので install.sh が別の配布物を選ぶ
+        run: |
+          bash installer/test-unix.sh dist-unix
+          rm dist-unix/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genba-os-${{ matrix.name }}
+          path: dist-unix
+
+  # v* タグを push すると、全テストの合格後に下書きリリースを作る（確認してから手動で公開）
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [backend, integration, frontend, package-windows, package-unix]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" backend/Cargo.toml
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" * --verify-tag --draft --generate-notes --title "現場OS $GITHUB_REF_NAME"
 
   frontend:
     runs-on: ubuntu-latest
